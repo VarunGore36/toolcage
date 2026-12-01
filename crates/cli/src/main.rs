@@ -209,7 +209,7 @@ enum Audit {
         #[arg(long, default_value = "10")]
         lines: usize,
         /// Follow the log as it grows (like tail -f).
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = false)]
         follow: bool,
         /// Filter by session (comma-separated for multiple).
         #[arg(long)]

@@ -2192,6 +2192,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "tempfile",
  "toolcage-approval",
  "toolcage-audit",
  "toolcage-backend",

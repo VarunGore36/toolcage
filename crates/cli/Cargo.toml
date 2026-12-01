@@ -25,3 +25,6 @@ toolcage-capability = { path = "../capability" }
 toolcage-mcp = { path = "../mcp" }
 toolcage-approval = { path = "../approval" }
 libc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
