@@ -211,13 +211,13 @@ enum Audit {
         /// Follow the log as it grows (like tail -f).
         #[arg(long, default_value_t = true)]
         follow: bool,
-        /// Filter by session.
+        /// Filter by session (comma-separated for multiple).
         #[arg(long)]
         session: Option<String>,
-        /// Filter by action.
+        /// Filter by action (comma-separated for multiple).
         #[arg(long)]
         action: Option<String>,
-        /// Filter by decision.
+        /// Filter by decision (comma-separated for multiple).
         #[arg(long)]
         decision: Option<String>,
         /// Show only events after this timestamp (RFC3339 or UNIX epoch).
@@ -2201,6 +2201,20 @@ credentials:
                 let since_ts = since.as_ref().map(|s| parse_ts(s)).transpose()?;
                 let until_ts = until.as_ref().map(|s| parse_ts(s)).transpose()?;
 
+                // Parse comma-separated filter values
+                let sessions: Vec<String> = session
+                    .as_ref()
+                    .map(|s| s.split(',').map(|v| v.trim().to_string()).collect())
+                    .unwrap_or_default();
+                let actions: Vec<String> = action
+                    .as_ref()
+                    .map(|s| s.split(',').map(|v| v.trim().to_string()).collect())
+                    .unwrap_or_default();
+                let decisions: Vec<String> = decision
+                    .as_ref()
+                    .map(|s| s.split(',').map(|v| v.trim().to_string()).collect())
+                    .unwrap_or_default();
+
                 let _f = std::fs::File::open(&log)
                     .with_context(|| format!("read audit log {}", log.display()))?;
                 let mut lines_vec: Vec<String> = Vec::new();
@@ -2222,6 +2236,15 @@ credentials:
                     if let Some(ref event) = event_opt {
                         let ts = event.ts_wall.parse::<i64>().unwrap_or(0);
                         if since_ts.is_some_and(|s| ts < s) || until_ts.is_some_and(|u| ts > u) {
+                            continue;
+                        }
+                        if !sessions.is_empty() && !sessions.contains(&event.session) {
+                            continue;
+                        }
+                        if !actions.is_empty() && !actions.contains(&event.action) {
+                            continue;
+                        }
+                        if !decisions.is_empty() && !decisions.contains(&event.decision) {
                             continue;
                         }
                     }
@@ -2249,24 +2272,20 @@ credentials:
                                     serde_json::from_str(line);
                                 let mut pass = true;
                                 if let Ok(ref event) = e {
-                                    if let Some(s) = &session {
-                                        if event.session != *s {
-                                            pass = false;
-                                        }
+                                    if !sessions.is_empty() && !sessions.contains(&event.session) {
+                                        pass = false;
                                     }
-                                    if pass {
-                                        if let Some(a) = &action {
-                                            if event.action != *a {
-                                                pass = false;
-                                            }
-                                        }
+                                    if pass
+                                        && !actions.is_empty()
+                                        && !actions.contains(&event.action)
+                                    {
+                                        pass = false;
                                     }
-                                    if pass {
-                                        if let Some(d) = &decision {
-                                            if event.decision != *d {
-                                                pass = false;
-                                            }
-                                        }
+                                    if pass
+                                        && !decisions.is_empty()
+                                        && !decisions.contains(&event.decision)
+                                    {
+                                        pass = false;
                                     }
                                     // Timestamp filtering
                                     if pass {
@@ -2279,9 +2298,9 @@ credentials:
                                     }
                                 } else {
                                     // If we can't parse, skip unless no filters
-                                    if session.is_some()
-                                        || action.is_some()
-                                        || decision.is_some()
+                                    if !sessions.is_empty()
+                                        || !actions.is_empty()
+                                        || !decisions.is_empty()
                                         || since_ts.is_some()
                                         || until_ts.is_some()
                                     {
