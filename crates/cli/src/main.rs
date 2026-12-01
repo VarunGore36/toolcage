@@ -201,6 +201,26 @@ enum Audit {
         #[arg(long)]
         log: PathBuf,
     },
+    /// Tail/follow an audit log in real-time (like `tail -f`).
+    Tail {
+        #[arg(long)]
+        log: PathBuf,
+        /// Number of lines to show from the end before following.
+        #[arg(long, default_value = "10")]
+        lines: usize,
+        /// Follow the log as it grows (like tail -f).
+        #[arg(long, default_value_t = true)]
+        follow: bool,
+        /// Filter by session.
+        #[arg(long)]
+        session: Option<String>,
+        /// Filter by action.
+        #[arg(long)]
+        action: Option<String>,
+        /// Filter by decision.
+        #[arg(long)]
+        decision: Option<String>,
+    },
 }
 
 type AuditOp = Audit;
