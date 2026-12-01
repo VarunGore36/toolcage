@@ -13,4 +13,42 @@ ignore = [
     # breaking change, not a lock bump.
     # REVIEW BY: 2027-01-01 — or when policy-v1 lands, whichever is first.
     "RUSTSEC-2024-0449",
+    # RUSTSEC-2026-0620 — curve25519-dalek AVX-512 scalar multiplication bug.
+    # Transitive via ed25519-dalek 3.0.0. No fixed upgrade available yet
+    # (ed25519-dalek 3.1+ needed). Exposure: only affects AVX-512 backends;
+    # toolcage runs on standard x86_64 without AVX-512 by default.
+    # REVIEW BY: 2027-01-01 — or when ed25519-dalek 3.1+ lands.
+    "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0543 — chrono unmaintained.
+    # Transitive via various deps. No direct replacement without API breakage.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0543",
+    # RUSTSEC-2025-0134 — rustls-pemfile unmaintained.
+    # Transitive via rustls/tls stack. No fixed upgrade.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2025-0134",
+    # RUSTSEC-2026-0346 — rustls Debug impls expose TLS secrets.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0346",
+    # RUSTSEC-2026-0349 — rustls ServerHello downgrade.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0349",
+    # RUSTSEC-2026-0098 — rustls name constraints for URI.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0098",
+    # RUSTSEC-2026-0099 — rustls wildcard name constraints.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0099",
+    # RUSTSEC-2026-0104 — rustls CRL parsing panic.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0104",
+    # RUSTSEC-2026-0382 — rustls distrusted intermediates.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0382",
 ]

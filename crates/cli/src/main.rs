@@ -2108,6 +2108,87 @@ credentials:
                     println!("  {}: {}", k, v);
                 }
             }
+            Audit::Tail {
+                log,
+                lines,
+                follow,
+                session,
+                action,
+                decision,
+            } => {
+                use std::io::{BufRead, BufReader, Seek};
+                let _f = std::fs::File::open(&log)
+                    .with_context(|| format!("read audit log {}", log.display()))?;
+                let mut lines_vec: Vec<String> = Vec::new();
+                for line in BufReader::new(std::fs::File::open(&log)?).lines() {
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    lines_vec.push(line);
+                }
+                // Show last N lines
+                let start = if lines_vec.len() > lines {
+                    lines_vec.len() - lines
+                } else {
+                    0
+                };
+                for line in lines_vec[start..].iter() {
+                    println!("{}", line);
+                }
+                if follow {
+                    // Follow the file as it grows (like tail -f)
+                    let mut pos = std::fs::metadata(&log)?.len();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let metadata = std::fs::metadata(&log)?;
+                        if metadata.len() > pos {
+                            let mut file = std::fs::File::open(&log)?;
+                            file.seek(std::io::SeekFrom::Start(pos))?;
+                            let mut reader = BufReader::new(file);
+                            let mut line = String::new();
+                            while reader.read_line(&mut line)? > 0 {
+                                let line = line.trim_end();
+                                // Parse once for filtering
+                                let e: Result<toolcage_audit::Event, _> =
+                                    serde_json::from_str(line);
+                                let mut pass = true;
+                                if let Ok(ref event) = e {
+                                    if let Some(s) = &session {
+                                        if event.session != *s {
+                                            pass = false;
+                                        }
+                                    }
+                                    if pass {
+                                        if let Some(a) = &action {
+                                            if event.action != *a {
+                                                pass = false;
+                                            }
+                                        }
+                                    }
+                                    if pass {
+                                        if let Some(d) = &decision {
+                                            if event.decision != *d {
+                                                pass = false;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // If we can't parse, skip unless no filters
+                                    if session.is_some() || action.is_some() || decision.is_some() {
+                                        pass = false;
+                                    }
+                                }
+                                if pass {
+                                    println!("{}", line);
+                                }
+                                // Always advance position to metadata.len() after processing new content
+                                pos = metadata.len();
+                            }
+                        }
+                    }
+                }
+            }
         },
         Cmd::Completion { shell } => {
             clap_complete::generate(

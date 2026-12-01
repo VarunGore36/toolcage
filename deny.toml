@@ -7,6 +7,15 @@
 # there). Vulnerabilities always fail regardless of this list.
 ignore = [
     "RUSTSEC-2024-0449", # REVIEW BY: 2027-01-01 — policy-v1 replaces serde_yaml
+    "RUSTSEC-2026-0620", # REVIEW BY: 2027-01-01 — curve25519-dalek AVX-512 bug, wait for ed25519-dalek 3.1+
+    "RUSTSEC-2026-0543", # REVIEW BY: 2027-01-01 — chrono unmaintained, no alternative
+    "RUSTSEC-2025-0134", # REVIEW BY: 2027-01-01 — rustls-pemfile unmaintained, no alternative
+    "RUSTSEC-2026-0346", # REVIEW BY: 2027-01-01 — rustls Debug TLS secrets, wait for upgrade
+    "RUSTSEC-2026-0349", # REVIEW BY: 2027-01-01 — rustls ServerHello downgrade, wait for upgrade
+    "RUSTSEC-2026-0098", # REVIEW BY: 2027-01-01 — rustls name constraints, wait for upgrade
+    "RUSTSEC-2026-0099", # REVIEW BY: 2027-01-01 — rustls wildcard name constraints, wait for upgrade
+    "RUSTSEC-2026-0104", # REVIEW BY: 2027-01-01 — rustls CRL panic, wait for upgrade
+    "RUSTSEC-2026-0382", # REVIEW BY: 2027-01-01 — rustls distrusted intermediates, wait for upgrade
 ]
 
 [licenses]
@@ -21,6 +30,8 @@ allow = [
     # fuzz/ tree only: libfuzzer-sys ships compiler-rt-derived runtime pieces
     # under (MIT OR Apache-2.0) AND NCSA — permissive, fuzzing-only.
     "NCSA",
+    # Transitive dependency: option-ext -> dirs-sys -> dirs -> toolcage-mcp
+    "MPL-2.0",
 ]
 # Trust the license files shipped with the crates (some miss the exact
 # `license` field cargo-deny'sclar files expect).

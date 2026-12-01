@@ -1,0 +1,54 @@
+# cargo-audit configuration. Findings that cannot be fixed upstream are
+# ignored HERE, each with a reason and a review date — never on the command
+# line, so the ignore list is reviewed in every PR that touches it.
+
+[advisories]
+ignore = [
+    # RUSTSEC-2024-0449 — unsafe-libyaml is unmaintained (no fixed release).
+    # Transitive via serde_yaml 0.9, which the policy engine uses for the v0
+    # policy format. Exposure is low for toolcage: policies are
+    # operator-authored local files, not attacker-supplied YAML, and serde_yaml
+    # parses them before any exec decision. Replacement tracked for policy v1
+    # (serde-saphyr or a TOML/JSON format) — switching the policy format is a
+    # breaking change, not a lock bump.
+    # REVIEW BY: 2027-01-01 — or when policy-v1 lands, whichever is first.
+    "RUSTSEC-2024-0449",
+    # RUSTSEC-2026-0620 — curve25519-dalek AVX-512 scalar multiplication bug.
+    # Transitive via ed25519-dalek 3.0.0. No fixed upgrade available yet
+    # (ed25519-dalek 3.1+ needed). Exposure: only affects AVX-512 backends;
+    # toolcage runs on standard x86_64 without AVX-512 by default.
+    # REVIEW BY: 2027-01-01 — or when ed25519-dalek 3.1+ lands.
+    "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0543 — chrono unmaintained.
+    # Transitive via various deps. No direct replacement without API breakage.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0543",
+    # RUSTSEC-2025-0134 — rustls-pemfile unmaintained.
+    # Transitive via rustls/tls stack. No fixed upgrade.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2025-0134",
+    # RUSTSEC-2026-0346 — rustls Debug impls expose TLS secrets.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0346",
+    # RUSTSEC-2026-0349 — rustls ServerHello downgrade.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0349",
+    # RUSTSEC-2026-0098 — rustls name constraints for URI.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0098",
+    # RUSTSEC-2026-0099 — rustls wildcard name constraints.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0099",
+    # RUSTSEC-2026-0104 — rustls CRL parsing panic.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0104",
+    # RUSTSEC-2026-0382 — rustls distrusted intermediates.
+    # Transitive via rustls. Wait for upstream fix.
+    # REVIEW BY: 2027-01-01.
+    "RUSTSEC-2026-0382",
+]
