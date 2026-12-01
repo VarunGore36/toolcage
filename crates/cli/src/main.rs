@@ -220,6 +220,12 @@ enum Audit {
         /// Filter by decision.
         #[arg(long)]
         decision: Option<String>,
+        /// Show only events after this timestamp (RFC3339 or UNIX epoch).
+        #[arg(long)]
+        since: Option<String>,
+        /// Show only events before this timestamp (RFC3339 or UNIX epoch).
+        #[arg(long)]
+        until: Option<String>,
     },
 }
 
@@ -2115,8 +2121,30 @@ credentials:
                 session,
                 action,
                 decision,
+                since,
+                until,
             } => {
                 use std::io::{BufRead, BufReader, Seek};
+
+                // Parse timestamp filters
+                fn parse_ts(s: &str) -> anyhow::Result<i64> {
+                    // Try RFC3339 first
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+                        return Ok(dt.timestamp());
+                    }
+                    // Try UNIX epoch
+                    if let Ok(ts) = s.parse::<i64>() {
+                        return Ok(ts);
+                    }
+                    anyhow::bail!(
+                        "invalid timestamp format (use RFC3339 or UNIX epoch): {}",
+                        s
+                    );
+                }
+
+                let since_ts = since.as_ref().map(|s| parse_ts(s)).transpose()?;
+                let until_ts = until.as_ref().map(|s| parse_ts(s)).transpose()?;
+
                 let _f = std::fs::File::open(&log)
                     .with_context(|| format!("read audit log {}", log.display()))?;
                 let mut lines_vec: Vec<String> = Vec::new();
@@ -2127,13 +2155,19 @@ credentials:
                     }
                     lines_vec.push(line);
                 }
-                // Show last N lines
+                // Show last N lines (with timestamp filtering)
                 let start = if lines_vec.len() > lines {
                     lines_vec.len() - lines
                 } else {
                     0
                 };
                 for line in lines_vec[start..].iter() {
+                    if let Ok(event) = serde_json::from_str::<toolcage_audit::Event>(line) {
+                        let ts = event.ts_wall.parse::<i64>().unwrap_or(0);
+                        if since_ts.is_some_and(|s| ts < s) || until_ts.is_some_and(|u| ts > u) {
+                            continue;
+                        }
+                    }
                     println!("{}", line);
                 }
                 if follow {
@@ -2173,9 +2207,23 @@ credentials:
                                             }
                                         }
                                     }
+                                    // Timestamp filtering
+                                    if pass {
+                                        let ts = event.ts_wall.parse::<i64>().unwrap_or(0);
+                                        if since_ts.is_some_and(|s| ts < s)
+                                            || until_ts.is_some_and(|u| ts > u)
+                                        {
+                                            pass = false;
+                                        }
+                                    }
                                 } else {
                                     // If we can't parse, skip unless no filters
-                                    if session.is_some() || action.is_some() || decision.is_some() {
+                                    if session.is_some()
+                                        || action.is_some()
+                                        || decision.is_some()
+                                        || since_ts.is_some()
+                                        || until_ts.is_some()
+                                    {
                                         pass = false;
                                     }
                                 }

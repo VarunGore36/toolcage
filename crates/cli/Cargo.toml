@@ -11,6 +11,7 @@ clap_complete = "4"
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
 toolcage-policy = { path = "../policy" }
 toolcage-audit = { path = "../audit", features = ["merkle"] }
 toolcage-supervisor = { path = "../supervisor" }
