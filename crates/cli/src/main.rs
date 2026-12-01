@@ -229,6 +229,9 @@ enum Audit {
         /// Colorize output by decision (allow=green, deny=red, etc.).
         #[arg(long, default_value_t = false)]
         color: bool,
+        /// Output raw JSON lines without parsing or filtering.
+        #[arg(long, default_value_t = false)]
+        raw: bool,
     },
 }
 
@@ -2127,8 +2130,43 @@ credentials:
                 since,
                 until,
                 color,
+                raw,
             } => {
                 use std::io::{BufRead, BufReader, Seek};
+
+                // Raw mode: just output raw JSON lines without parsing/filtering
+                if raw {
+                    let _f = std::fs::File::open(&log)
+                        .with_context(|| format!("read audit log {}", log.display()))?;
+                    for line in BufReader::new(std::fs::File::open(&log)?).lines() {
+                        let line = line?;
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        println!("{}", line);
+                    }
+                    if follow {
+                        let mut pos = std::fs::metadata(&log)?.len();
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            let metadata = std::fs::metadata(&log)?;
+                            if metadata.len() > pos {
+                                let mut file = std::fs::File::open(&log)?;
+                                file.seek(std::io::SeekFrom::Start(pos))?;
+                                let mut reader = BufReader::new(file);
+                                let mut line = String::new();
+                                while reader.read_line(&mut line)? > 0 {
+                                    let line = line.trim_end();
+                                    if !line.is_empty() {
+                                        println!("{}", line);
+                                    }
+                                    pos = metadata.len();
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
 
                 // Colorize output based on decision
                 let colorize = |line: &str, event: &toolcage_audit::Event| -> String {
