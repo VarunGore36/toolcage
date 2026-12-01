@@ -226,6 +226,9 @@ enum Audit {
         /// Show only events before this timestamp (RFC3339 or UNIX epoch).
         #[arg(long)]
         until: Option<String>,
+        /// Colorize output by decision (allow=green, deny=red, etc.).
+        #[arg(long, default_value_t = false)]
+        color: bool,
     },
 }
 
@@ -2123,8 +2126,23 @@ credentials:
                 decision,
                 since,
                 until,
+                color,
             } => {
                 use std::io::{BufRead, BufReader, Seek};
+
+                // Colorize output based on decision
+                let colorize = |line: &str, event: &toolcage_audit::Event| -> String {
+                    if !color {
+                        return line.to_string();
+                    }
+                    match event.decision.as_str() {
+                        "allow" => format!("\x1b[32m{}\x1b[0m", line), // green
+                        "deny" => format!("\x1b[31m{}\x1b[0m", line),  // red
+                        "pause" => format!("\x1b[33m{}\x1b[0m", line), // yellow
+                        "error" => format!("\x1b[35m{}\x1b[0m", line), // magenta
+                        _ => line.to_string(),
+                    }
+                };
 
                 // Parse timestamp filters
                 fn parse_ts(s: &str) -> anyhow::Result<i64> {
@@ -2162,13 +2180,18 @@ credentials:
                     0
                 };
                 for line in lines_vec[start..].iter() {
-                    if let Ok(event) = serde_json::from_str::<toolcage_audit::Event>(line) {
+                    let event_opt = serde_json::from_str::<toolcage_audit::Event>(line).ok();
+                    if let Some(ref event) = event_opt {
                         let ts = event.ts_wall.parse::<i64>().unwrap_or(0);
                         if since_ts.is_some_and(|s| ts < s) || until_ts.is_some_and(|u| ts > u) {
                             continue;
                         }
                     }
-                    println!("{}", line);
+                    let colored = event_opt
+                        .as_ref()
+                        .map(|e| colorize(line, e))
+                        .unwrap_or_else(|| line.to_string());
+                    println!("{}", colored);
                 }
                 if follow {
                     // Follow the file as it grows (like tail -f)
@@ -2228,7 +2251,13 @@ credentials:
                                     }
                                 }
                                 if pass {
-                                    println!("{}", line);
+                                    let event_opt =
+                                        serde_json::from_str::<toolcage_audit::Event>(line).ok();
+                                    let colored = event_opt
+                                        .as_ref()
+                                        .map(|e| colorize(line, e))
+                                        .unwrap_or_else(|| line.to_string());
+                                    println!("{}", colored);
                                 }
                                 // Always advance position to metadata.len() after processing new content
                                 pos = metadata.len();
