@@ -177,15 +177,34 @@ jobs:
           firecracker --version
       - name: Install guest kernel + rootfs for live VM tests
         run: |
-          set -e
+          # Best-effort: download latest Firecracker CI guest images.
+          # Non-fatal — live VM tests skip gracefully when images are missing.
           sudo mkdir -p /var/lib/toolcage
-          # Firecracker official quick-start kernel (x86_64, ~2 MB)
-          curl -fsSL "https://s3.amazonaws.com/spec.ccfc.min/img/quick_start_guide/x86_64/kernel/vmlinux.bin" \
-            -o /var/lib/toolcage/vmlinux
-          # Firecracker official quick-start rootfs (Ubuntu 18.04, x86_64)
-          curl -fsSL "https://s3.amazonaws.com/spec.ccfc.min/img/quick_start_guide/x86_64/rootfs/bionic/x86_64/rootfs.ext4" \
-            -o /var/lib/toolcage/rootfs.ext4
-          ls -lh /var/lib/toolcage/vmlinux /var/lib/toolcage/rootfs.ext4
+          ARCH="x86_64"
+          S3="https://s3.amazonaws.com/spec.ccfc.min"
+          CI_PREFIX=$(curl -fsSL --max-time 30 "$S3?list-type=2&prefix=firecracker-ci/&delimiter=/" 2>/dev/null \
+            | grep -oP "(?<=<Prefix>)firecracker-ci/[0-9]{8}-[^/]+/(?=</Prefix>)" \
+            | sort | tail -1) || true
+          if [ -n "$CI_PREFIX" ]; then
+            # Kernel
+            KERNEL_KEY=$(curl -fsSL --max-time 30 "$S3?list-type=2&prefix=${CI_PREFIX}${ARCH}/vmlinux-" 2>/dev/null \
+              | grep -oP "(?<=<Key>)(${CI_PREFIX}${ARCH}/vmlinux-[0-9]+\.[0-9]+\.[0-9]{1,3})(?=</Key>)" \
+              | sort -V | tail -1) || true
+            if [ -n "$KERNEL_KEY" ]; then
+              curl -fsSL --max-time 60 "$S3/$KERNEL_KEY" -o /var/lib/toolcage/vmlinux || true
+            fi
+            # Rootfs: download squashfs and convert to ext4 (Firecracker needs ext4 block device)
+            ROOTFS_KEY=$(curl -fsSL --max-time 30 "$S3?list-type=2&prefix=${CI_PREFIX}${ARCH}/ubuntu-" 2>/dev/null \
+              | grep -oP "(?<=<Key>)(${CI_PREFIX}${ARCH}/ubuntu-[0-9]+\.[0-9]+\.squashfs)(?=</Key>)" \
+              | sort -V | tail -1) || true
+            if [ -n "$ROOTFS_KEY" ] && command -v unsquashfs >/dev/null 2>&1 && command -v mkfs.ext4 >/dev/null 2>&1; then
+              curl -fsSL --max-time 120 "$S3/$ROOTFS_KEY" -o /tmp/rootfs.squashfs || true
+              unsquashfs -o /tmp/sqfs /tmp/rootfs.squashfs 2>/dev/null || true
+              sudo mkfs.ext4 -d /tmp/sqfs/squashfs-root -F /var/lib/toolcage/rootfs.ext4 2>/dev/null || true
+            fi
+          fi
+          ls -lh /var/lib/toolcage/vmlinux /var/lib/toolcage/rootfs.ext4 2>/dev/null \
+            || echo "Guest images not available — live Tier 2 VM tests will skip"
       - name: Exercise Tier 2 Firecracker driver against real VM
         run: |
           cargo run --release -p toolcage-cli -- doctor

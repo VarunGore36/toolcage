@@ -822,6 +822,10 @@ fn main() -> anyhow::Result<()> {
                     approval_queue_path: None,
                     policy_path: None,
                     hot_reload: false,
+                    #[cfg(feature = "cedar")]
+                    cedar_engine: None,
+                    #[cfg(feature = "hot-reload")]
+                    policy_watcher: None,
                 };
                 let req = toolcage_policy::Request {
                     action: "proc.exec".into(),
@@ -863,6 +867,10 @@ fn main() -> anyhow::Result<()> {
                 approval_queue_path: None,
                 policy_path: None,
                 hot_reload: false,
+                #[cfg(feature = "cedar")]
+                cedar_engine: None,
+                #[cfg(feature = "hot-reload")]
+                policy_watcher: None,
             };
 
             let o = sup.exec(&argv)?;
@@ -962,6 +970,10 @@ fn main() -> anyhow::Result<()> {
                 approval_queue_path: None,
                 policy_path: None,
                 hot_reload: false,
+                #[cfg(feature = "cedar")]
+                cedar_engine: None,
+                #[cfg(feature = "hot-reload")]
+                policy_watcher: None,
             };
             let mut broker = toolcage_broker::Broker::new();
             if !secret_value.is_empty() {

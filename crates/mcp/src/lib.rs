@@ -424,6 +424,10 @@ mod server_registry_tests {
             approval_queue_path: None,
             policy_path: None,
             hot_reload: false,
+            #[cfg(feature = "cedar")]
+            cedar_engine: None,
+            #[cfg(feature = "hot-reload")]
+            policy_watcher: None,
         }
     }
 
@@ -570,6 +574,10 @@ net:
             approval_queue_path: None,
             policy_path: None,
             hot_reload: false,
+            #[cfg(feature = "cedar")]
+            cedar_engine: None,
+            #[cfg(feature = "hot-reload")]
+            policy_watcher: None,
         };
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
@@ -710,6 +718,10 @@ net:
             approval_queue_path: None,
             policy_path: None,
             hot_reload: false,
+            #[cfg(feature = "cedar")]
+            cedar_engine: None,
+            #[cfg(feature = "hot-reload")]
+            policy_watcher: None,
         };
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
@@ -746,6 +758,10 @@ net:
             approval_queue_path: None,
             policy_path: None,
             hot_reload: false,
+            #[cfg(feature = "cedar")]
+            cedar_engine: None,
+            #[cfg(feature = "hot-reload")]
+            policy_watcher: None,
         };
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
@@ -785,6 +801,10 @@ net:
             approval_queue_path: None,
             policy_path: None,
             hot_reload: false,
+            #[cfg(feature = "cedar")]
+            cedar_engine: None,
+            #[cfg(feature = "hot-reload")]
+            policy_watcher: None,
         };
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
@@ -1269,6 +1289,10 @@ impl ServerProcess {
             approval_queue_path: None,
             policy_path: None,
             hot_reload: false,
+            #[cfg(feature = "cedar")]
+            cedar_engine: None,
+            #[cfg(feature = "hot-reload")]
+            policy_watcher: None,
         };
 
         // Spawn the server process

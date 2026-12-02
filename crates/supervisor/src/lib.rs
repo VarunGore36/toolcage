@@ -238,7 +238,7 @@ impl Supervisor {
         policy_path: Option<PathBuf>,
         hot_reload: bool,
     ) -> anyhow::Result<Self> {
-        let sup = Self {
+        let mut sup = Self {
             policy,
             audit_path,
             session,

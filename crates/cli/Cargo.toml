@@ -12,9 +12,9 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
-toolcage-policy = { path = "../policy" }
+toolcage-policy = { path = "../policy", features = [] }
 toolcage-audit = { path = "../audit", features = ["merkle"] }
-toolcage-supervisor = { path = "../supervisor" }
+toolcage-supervisor = { path = "../supervisor", features = [] }
 toolcage-proxy = { path = "../proxy" }
 toolcage-broker = { path = "../broker" }
 toolcage-backend = { path = "../backend" }
@@ -25,6 +25,11 @@ toolcage-capability = { path = "../capability" }
 toolcage-mcp = { path = "../mcp" }
 toolcage-approval = { path = "../approval" }
 libc.workspace = true
+
+[features]
+default = []
+cedar = ["toolcage-policy/cedar", "toolcage-supervisor/cedar"]
+hot-reload = ["toolcage-supervisor/hot-reload"]
 
 [dev-dependencies]
 tempfile = "3"
