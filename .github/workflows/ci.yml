@@ -175,7 +175,18 @@ jobs:
           sudo chmod a+x /usr/local/bin/firecracker /usr/local/bin/jailer
           if [ -e /dev/kvm ]; then sudo chmod 0666 /dev/kvm || true; fi
           firecracker --version
-      - name: Exercise Tier 2 Firecracker driver and warm-pool
+      - name: Install guest kernel + rootfs for live VM tests
+        run: |
+          set -e
+          sudo mkdir -p /var/lib/toolcage
+          # Firecracker official quick-start kernel (x86_64, ~2 MB)
+          curl -fsSL "https://s3.amazonaws.com/spec.ccfc.min/img/quick_start_guide/x86_64/kernel/vmlinux.bin" \
+            -o /var/lib/toolcage/vmlinux
+          # Firecracker official quick-start rootfs (Ubuntu 18.04, x86_64)
+          curl -fsSL "https://s3.amazonaws.com/spec.ccfc.min/img/quick_start_guide/x86_64/rootfs/bionic/x86_64/rootfs.ext4" \
+            -o /var/lib/toolcage/rootfs.ext4
+          ls -lh /var/lib/toolcage/vmlinux /var/lib/toolcage/rootfs.ext4
+      - name: Exercise Tier 2 Firecracker driver against real VM
         run: |
           cargo run --release -p toolcage-cli -- doctor
           cargo test -p toolcage-backend-fc -- --nocapture
