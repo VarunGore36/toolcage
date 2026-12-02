@@ -238,6 +238,7 @@ impl Supervisor {
         policy_path: Option<PathBuf>,
         hot_reload: bool,
     ) -> anyhow::Result<Self> {
+        #[cfg_attr(not(feature = "hot-reload"), allow(unused_mut))]
         let mut sup = Self {
             policy,
             audit_path,
