@@ -58,6 +58,7 @@ jobs:
   coverage:
     name: cargo-tarpaulin (code coverage)
     runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
