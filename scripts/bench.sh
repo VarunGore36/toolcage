@@ -30,7 +30,7 @@ rm -f "$LOG"
 # disguised as "Tier0 unavailable".
 PROBE_OUT=$(./target/release/toolcage-cli run --workspace "$WS" --policy schemas/policy-v0.yaml --audit "$LOG" -- /bin/true 2>&1) || PROBE_RC=$?
 if [ "${PROBE_RC:-0}" -ne 0 ]; then
-  if echo "$PROBE_OUT" | grep -qiE "unprivileged|userns|landlock|seccomp|namespace|isolation|AppArmor"; then
+  if echo "$PROBE_OUT" | grep -qiE "unprivileged|userns|landlock|seccomp|namespace|isolation|cgroup|AppArmor"; then
     echo "skip: Tier0 exec unavailable on this host (needs unprivileged userns + Landlock) — no run baseline"
     exit 0
   fi

@@ -62,9 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-tarpaulin@0.22.0
+      - run: cargo install cargo-tarpaulin --version 0.22.0 --force
       # Run coverage over the workspace except fuzz (separate workspace) and
       # backend-ns (fork-heavy exec tests segfault under instrumentation).
       - run: cargo tarpaulin --out Html --output-dir target/tarpaulin --workspace --exclude toolcage-fuzz --exclude toolcage-backend-ns --fail-under 80
