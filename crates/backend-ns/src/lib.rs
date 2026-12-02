@@ -54,6 +54,11 @@
 //!   `reboot`, `swapon`, `swapoff`, `iopl`, `ioperm`: require `CAP_SYS_ADMIN` /
 //!   `CAP_SYS_MODULE` / `CAP_SYS_RAWIO` / `CAP_SYS_BOOT` in `init_user_ns`, which
 //!   an unprivileged `CLONE_NEWUSER` child never possesses (`EPERM`).
+//!
+//! `manual_c_str_literals` is allowed because `c"/"` byte-string literals are
+//! not parseable by syn 1.0 (used by cargo-tarpaulin 0.19/0.22). We use
+//! `CStr::from_bytes_with_nul()` instead.
+#![allow(clippy::manual_c_str_literals)]
 
 use libc::{
     c_char, c_int, c_long, c_uint, c_ulong, c_void, getgid, getuid, prctl, sock_filter, sock_fprog,
@@ -62,7 +67,7 @@ use libc::{
     STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, WEXITSTATUS, WIFEXITED, WNOHANG,
 };
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -947,7 +952,7 @@ fn isolated_exec(
             unsafe {
                 libc::mount(
                     std::ptr::null(),
-                    c"/".as_ptr(),
+                    CStr::from_bytes_with_nul(b"/\0").unwrap().as_ptr(),
                     std::ptr::null(),
                     libc::MS_PRIVATE | libc::MS_REC,
                     std::ptr::null(),
@@ -957,14 +962,19 @@ fn isolated_exec(
             // Read-only system dirs (guest may read/execute, never write).
             // CStr literals on purpose: these pointers go to mount(2) as C
             // strings, and a `&str` would rely on rustc's unspecified trailing
-            for sysdir in &[c"/usr", c"/bin", c"/lib", c"/lib64"] {
+            for sysdir in &[
+                CStr::from_bytes_with_nul(b"/usr\0").unwrap(),
+                CStr::from_bytes_with_nul(b"/bin\0").unwrap(),
+                CStr::from_bytes_with_nul(b"/lib\0").unwrap(),
+                CStr::from_bytes_with_nul(b"/lib64\0").unwrap(),
+            ] {
                 if unsafe { libc::access(sysdir.as_ptr() as *const libc::c_char, libc::F_OK) } == 0
                 {
                     let _ = unsafe {
                         libc::mount(
                             sysdir.as_ptr() as *const libc::c_char,
                             sysdir.as_ptr() as *const libc::c_char,
-                            c"".as_ptr(),
+                            CStr::from_bytes_with_nul(b"\0").unwrap().as_ptr(),
                             libc::MS_BIND | libc::MS_REC,
                             std::ptr::null(),
                         )
@@ -973,7 +983,7 @@ fn isolated_exec(
                         libc::mount(
                             std::ptr::null(),
                             sysdir.as_ptr() as *const libc::c_char,
-                            c"".as_ptr(),
+                            CStr::from_bytes_with_nul(b"\0").unwrap().as_ptr(),
                             libc::MS_RDONLY | libc::MS_BIND | libc::MS_REMOUNT,
                             std::ptr::null(),
                         )
@@ -1512,7 +1522,12 @@ fn apply_landlock(workspace: &str) {
             && ["/usr", "/bin", "/lib"]
                 .iter()
                 .all(|p| add_rule(ruleset, p, sys_rights))
-            && (unsafe { libc::access(c"/lib64".as_ptr(), libc::F_OK) } != 0
+            && (unsafe {
+                libc::access(
+                    CStr::from_bytes_with_nul(b"/lib64\0").unwrap().as_ptr(),
+                    libc::F_OK,
+                )
+            } != 0
                 || add_rule(ruleset, "/lib64", sys_rights));
         if ok {
             let rc = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0) };
