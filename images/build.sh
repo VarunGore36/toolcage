@@ -23,6 +23,15 @@ MEM=$5
 VCPU=${6:-1}
 MEM_MIB=${7:-512}
 
+if ! [[ "$VCPU" =~ ^[1-9][0-9]*$ ]]; then
+  echo "invalid vcpu count (must be positive integer): $VCPU" >&2
+  exit 2
+fi
+if ! [[ "$MEM_MIB" =~ ^[1-9][0-9]*$ ]]; then
+  echo "invalid mem-mib (must be positive integer): $MEM_MIB" >&2
+  exit 2
+fi
+
 for f in "$KERNEL" "$ROOTFS" "$SNAPSHOT" "$MEM"; do
   [ -f "$f" ] || { echo "missing artifact: $f" >&2; exit 1; }
 done
@@ -35,23 +44,73 @@ HOST_CLASS=$( (lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^ +/,"",$2); prin
 HOST_CLASS=${HOST_CLASS:-$(uname -m)}
 CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 VERSION=$(cat "$(dirname "$0")/../VERSION" 2>/dev/null || echo "0.1.0")
+KERNEL_HASH=$(sha "$KERNEL")
+ROOTFS_HASH=$(sha "$ROOTFS")
+SNAPSHOT_HASH=$(sha "$SNAPSHOT")
+MEM_HASH=$(sha "$MEM")
 
-cat > "$OUT/manifest.json" <<EOF
-{
-  "version": "$VERSION",
-  "host_class": "$HOST_CLASS",
-  "kernel": "$KERNEL",
-  "kernel_hash": "$(sha "$KERNEL")",
-  "rootfs": "$ROOTFS",
-  "rootfs_hash": "$(sha "$ROOTFS")",
-  "snapshot_path": "$SNAPSHOT",
-  "snapshot_hash": "$(sha "$SNAPSHOT")",
-  "mem_file_path": "$MEM",
-  "mem_file_hash": "$(sha "$MEM")",
-  "vcpu_count": $VCPU,
-  "mem_size_mib": $MEM_MIB,
-  "created_at": "$CREATED"
+if command -v jq >/dev/null 2>&1; then
+  jq -n \
+    --arg version "$VERSION" \
+    --arg host_class "$HOST_CLASS" \
+    --arg kernel "$KERNEL" \
+    --arg kernel_hash "$KERNEL_HASH" \
+    --arg rootfs "$ROOTFS" \
+    --arg rootfs_hash "$ROOTFS_HASH" \
+    --arg snapshot_path "$SNAPSHOT" \
+    --arg snapshot_hash "$SNAPSHOT_HASH" \
+    --arg mem_file_path "$MEM" \
+    --arg mem_file_hash "$MEM_HASH" \
+    --argjson vcpu_count "$VCPU" \
+    --argjson mem_size_mib "$MEM_MIB" \
+    --arg created_at "$CREATED" \
+    '{
+      version: $version,
+      host_class: $host_class,
+      kernel: $kernel,
+      kernel_hash: $kernel_hash,
+      rootfs: $rootfs,
+      rootfs_hash: $rootfs_hash,
+      snapshot_path: $snapshot_path,
+      snapshot_hash: $snapshot_hash,
+      mem_file_path: $mem_file_path,
+      mem_file_hash: $mem_file_hash,
+      vcpu_count: $vcpu_count,
+      mem_size_mib: $mem_size_mib,
+      created_at: $created_at
+    }' > "$OUT/manifest.json"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import json, sys
+_, out, ver, hc, k, kh, r, rh, s, sh, m, mh, vcpu, mem, created = sys.argv
+doc = {
+    "version": ver,
+    "host_class": hc,
+    "kernel": k,
+    "kernel_hash": kh,
+    "rootfs": r,
+    "rootfs_hash": rh,
+    "snapshot_path": s,
+    "snapshot_hash": sh,
+    "mem_file_path": m,
+    "mem_file_hash": mh,
+    "vcpu_count": int(vcpu),
+    "mem_size_mib": int(mem),
+    "created_at": created,
 }
-EOF
+with open(out, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+' "$OUT/manifest.json" \
+    "$VERSION" "$HOST_CLASS" \
+    "$KERNEL" "$KERNEL_HASH" \
+    "$ROOTFS" "$ROOTFS_HASH" \
+    "$SNAPSHOT" "$SNAPSHOT_HASH" \
+    "$MEM" "$MEM_HASH" \
+    "$VCPU" "$MEM_MIB" "$CREATED"
+else
+  echo "error: jq or python3 is required to write $OUT/manifest.json safely" >&2
+  exit 1
+fi
 echo "wrote $OUT/manifest.json"
 echo "sign it with: toolcage-cli image sign --dir $OUT --key-hex <key>"
