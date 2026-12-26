@@ -5,7 +5,10 @@
 use std::process::Command;
 
 fn run(extra: &[&str]) -> std::process::Output {
-    let dir = std::env::temp_dir().join(format!("tc-learn-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tc-learn-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;

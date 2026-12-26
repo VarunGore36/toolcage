@@ -185,6 +185,7 @@ pub fn route(
             anyhow::ensure!(ok && !revocation.is_revoked(t), "denied [token:deny]");
         }
     }
+    sup.token_rev_id = token.map(|t| t.rev_id.clone()).unwrap_or_default();
     match name {
         "run_command" => {
             let argv: Vec<String> = args
@@ -192,13 +193,21 @@ pub fn route(
                 .and_then(|v| v.as_array())
                 .ok_or_else(|| anyhow::anyhow!("denied [args:argv required]"))?
                 .iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect();
+                .map(|v| match v.as_str() {
+                    Some(s) => Ok(s.to_string()),
+                    None => Err(anyhow::anyhow!(
+                        "denied [args:argv elements must be strings]"
+                    )),
+                })
+                .collect::<anyhow::Result<Vec<String>>>()?;
             if argv.is_empty() {
                 anyhow::bail!("denied [args:argv cannot be empty]");
             }
-            let o = sup.exec(&argv)?;
+            let o = sup.exec_approved(&argv, approved)?;
             if !o.allowed {
+                if o.rule_ids.iter().any(|r| r == "approval:required") {
+                    anyhow::bail!("paused: approval required {:?}", o.rule_ids);
+                }
                 anyhow::bail!("denied {:?}", o.rule_ids);
             }
             // Byte counts, not lossy-UTF8 lengths: from_utf8_lossy turns each
@@ -224,34 +233,12 @@ pub fn route(
             } else {
                 "fs.write"
             };
-            let d = toolcage_policy::decide(
-                &sup.policy,
-                &toolcage_policy::Request {
-                    action: action.into(),
-                    host: None,
-                    method: None,
-                    path: None,
-                    fs_path: Some(path.into()),
-                    argv: None,
-                },
-            );
-            if !d.allow {
-                anyhow::bail!("denied {:?}", d.rule_ids);
-            }
-            if let Some(t) = token {
-                // Path axis of the token's rights (the gate above already
-                // verified the tag, the expiry and revocation).
-                let ok = sup
-                    .cap_key
-                    .as_ref()
-                    .map(|k| t.allows(k, Some(path), None, None, None))
-                    .unwrap_or(false);
-                if !ok {
-                    anyhow::bail!("denied [token:deny]");
-                }
-            }
+            let rule_ids = sup.check_fs(action, path, token, revocation, approved)?;
             // Host-mediated file copy happens here in real driver; v0 audits intent.
-            Ok(serde_json::json!({ "path": path, "checked": d.rule_ids }))
+            Ok(serde_json::json!({
+                "path": toolcage_policy::canonical_path(path),
+                "checked": rule_ids,
+            }))
         }
         "http_fetch" => {
             // Required arguments, no permissive defaults: an absent host must
@@ -363,18 +350,22 @@ impl LearnMode {
 /// supervisor exec, mediate its file/net calls through the same route().
 /// v0 validates the server command is argv-safe; real vsock proxying follows.
 pub fn check_server_cmd(argv: &[String]) -> anyhow::Result<()> {
+    let policy = toolcage_policy::Policy {
+        tool: "mcp-host".into(),
+        min_isolation: "tier0".into(),
+        ..Default::default()
+    };
+    check_server_cmd_with_policy(&policy, argv)
+}
+
+/// Validate a third-party MCP server command against an explicit policy.
+pub fn check_server_cmd_with_policy(
+    policy: &toolcage_policy::Policy,
+    argv: &[String],
+) -> anyhow::Result<()> {
     anyhow::ensure!(!argv.is_empty(), "empty server cmd");
     let d = toolcage_policy::decide(
-        &toolcage_policy::Policy {
-            tool: "mcp-host".into(),
-            min_isolation: "tier0".into(),
-            fs: Default::default(),
-            net: Default::default(),
-            credentials: vec![],
-            approval: Default::default(),
-            limits: Default::default(),
-            exec: Default::default(),
-        },
+        policy,
         &toolcage_policy::Request {
             action: "proc.exec".into(),
             host: None,
@@ -384,7 +375,7 @@ pub fn check_server_cmd(argv: &[String]) -> anyhow::Result<()> {
             argv: Some(argv.to_vec()),
         },
     );
-    anyhow::ensure!(d.allow, "server cmd rejected: shell strings not allowed");
+    anyhow::ensure!(d.allow, "server cmd rejected: {:?}", d.rule_ids);
     Ok(())
 }
 
@@ -409,26 +400,53 @@ mod server_registry_tests {
         toolcage_capability::Key::from_hex(&"ab".repeat(32)).unwrap()
     }
 
-    fn sup_with(cap_key: Option<toolcage_capability::Key>) -> toolcage_supervisor::Supervisor {
-        toolcage_supervisor::Supervisor {
-            policy: toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml"))
-                .unwrap(),
-            audit_path: std::env::temp_dir().join("tc-mcp-cap-test.jsonl"),
-            session: "t".into(),
-            tier: toolcage_backend::Tier::Tier0,
-            backend: None,
-            allow_unisolated: true,
-            cap_key,
-            token_rev_id: String::default(),
-            approval_queue: toolcage_approval::Queue::default(),
-            approval_queue_path: None,
-            policy_path: None,
-            hot_reload: false,
-            #[cfg(feature = "cedar")]
-            cedar_engine: None,
-            #[cfg(feature = "hot-reload")]
-            policy_watcher: None,
+    struct TestSup(toolcage_supervisor::Supervisor);
+
+    impl std::ops::Deref for TestSup {
+        type Target = toolcage_supervisor::Supervisor;
+        fn deref(&self) -> &Self::Target {
+            &self.0
         }
+    }
+
+    impl std::ops::DerefMut for TestSup {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    impl Drop for TestSup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0.audit_path);
+            let _ = std::fs::remove_file(format!("{}.taint", self.0.audit_path.display()));
+            let _ = std::fs::remove_file(format!(
+                "{}.approval-queue.json",
+                self.0.audit_path.display()
+            ));
+        }
+    }
+
+    fn unique_audit_path(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("tc-mcp-{tag}-{}-{n}.jsonl", std::process::id());
+        let p = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(format!("{}.taint", p.display()));
+        p
+    }
+
+    fn sup_with(cap_key: Option<toolcage_capability::Key>) -> TestSup {
+        let mut sup = toolcage_supervisor::Supervisor::default();
+        sup.policy =
+            toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml")).unwrap();
+        sup.audit_path = unique_audit_path("cap");
+        sup.session = "t".into();
+        sup.tier = toolcage_backend::Tier::Tier0;
+        sup.allow_unisolated = true;
+        sup.cap_key = cap_key;
+        TestSup(sup)
     }
 
     fn fs_call(
@@ -561,24 +579,13 @@ net:
 "#,
         )
         .unwrap();
-        let mut sup = toolcage_supervisor::Supervisor {
-            policy,
-            audit_path: std::env::temp_dir().join("tc-mcp-args-test.jsonl"),
-            session: "t".into(),
-            tier: toolcage_backend::Tier::Tier0,
-            backend: None,
-            allow_unisolated: true,
-            cap_key: None,
-            token_rev_id: String::default(),
-            approval_queue: toolcage_approval::Queue::default(),
-            approval_queue_path: None,
-            policy_path: None,
-            hot_reload: false,
-            #[cfg(feature = "cedar")]
-            cedar_engine: None,
-            #[cfg(feature = "hot-reload")]
-            policy_watcher: None,
-        };
+        let mut inner = toolcage_supervisor::Supervisor::default();
+        inner.policy = policy;
+        inner.audit_path = unique_audit_path("args");
+        inner.session = "t".into();
+        inner.tier = toolcage_backend::Tier::Tier0;
+        inner.allow_unisolated = true;
+        let mut sup = TestSup(inner);
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
         let mut proxy = toolcage_proxy::Proxy::new().unwrap();
@@ -703,26 +710,41 @@ net:
     }
 
     #[test]
+    fn run_command_rejects_non_string_argv_elements() {
+        let mut sup = sup_with(None);
+        let b = toolcage_broker::Broker::new();
+        let mut budgets = toolcage_proxy::Budgets::default();
+        let mut proxy = toolcage_proxy::Proxy::new().unwrap();
+        let rl = toolcage_capability::RevocationList::default();
+        let args = serde_json::json!({"argv": ["/bin/echo", 123]});
+        let e = route(
+            &mut sup,
+            &b,
+            &mut proxy,
+            &mut budgets,
+            None,
+            &rl,
+            "run_command",
+            &args,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("args:argv elements must be strings"),
+            "non-string argv element must be rejected, got: {e}"
+        );
+    }
+
+    #[test]
     fn unknown_tool_rejected() {
-        let mut sup = toolcage_supervisor::Supervisor {
-            policy: toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml"))
-                .unwrap(),
-            audit_path: std::env::temp_dir().join("tc-mcp-test.jsonl"),
-            session: "t".into(),
-            tier: toolcage_backend::Tier::Tier0,
-            backend: None,
-            allow_unisolated: true,
-            cap_key: None,
-            token_rev_id: String::default(),
-            approval_queue: toolcage_approval::Queue::default(),
-            approval_queue_path: None,
-            policy_path: None,
-            hot_reload: false,
-            #[cfg(feature = "cedar")]
-            cedar_engine: None,
-            #[cfg(feature = "hot-reload")]
-            policy_watcher: None,
-        };
+        let mut inner = toolcage_supervisor::Supervisor::default();
+        inner.policy =
+            toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml")).unwrap();
+        inner.audit_path = unique_audit_path("unknown");
+        inner.session = "t".into();
+        inner.tier = toolcage_backend::Tier::Tier0;
+        inner.allow_unisolated = true;
+        let mut sup = TestSup(inner);
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
         let mut proxy = toolcage_proxy::Proxy::new().unwrap();
@@ -744,25 +766,14 @@ net:
     fn run_command_without_backend_denies_fail_closed() {
         // run_command must never fall back to a host spawn: with no wired backend
         // (and no explicit opt-in) the tool call is denied, fail-closed.
-        let mut sup = toolcage_supervisor::Supervisor {
-            policy: toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml"))
-                .unwrap(),
-            audit_path: std::env::temp_dir().join("tc-mcp-isolation-test.jsonl"),
-            session: "t".into(),
-            tier: toolcage_backend::Tier::Tier0,
-            backend: None,
-            allow_unisolated: false,
-            cap_key: None,
-            token_rev_id: String::default(),
-            approval_queue: toolcage_approval::Queue::default(),
-            approval_queue_path: None,
-            policy_path: None,
-            hot_reload: false,
-            #[cfg(feature = "cedar")]
-            cedar_engine: None,
-            #[cfg(feature = "hot-reload")]
-            policy_watcher: None,
-        };
+        let mut inner = toolcage_supervisor::Supervisor::default();
+        inner.policy =
+            toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml")).unwrap();
+        inner.audit_path = unique_audit_path("isolation");
+        inner.session = "t".into();
+        inner.tier = toolcage_backend::Tier::Tier0;
+        inner.allow_unisolated = false;
+        let mut sup = TestSup(inner);
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
         let mut proxy = toolcage_proxy::Proxy::new().unwrap();
@@ -787,25 +798,14 @@ net:
         // I3 fail-closed: a presented token whose keyed tag cannot be verified
         // (no cap_key wired, or minted under another key) is denied.
         use toolcage_capability::{Key, Rights, Token};
-        let mut sup = toolcage_supervisor::Supervisor {
-            policy: toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml"))
-                .unwrap(),
-            audit_path: std::env::temp_dir().join("tc-mcp-token-test.jsonl"),
-            session: "t".into(),
-            tier: toolcage_backend::Tier::Tier0,
-            backend: None,
-            allow_unisolated: true,
-            cap_key: None,
-            token_rev_id: String::default(),
-            approval_queue: toolcage_approval::Queue::default(),
-            approval_queue_path: None,
-            policy_path: None,
-            hot_reload: false,
-            #[cfg(feature = "cedar")]
-            cedar_engine: None,
-            #[cfg(feature = "hot-reload")]
-            policy_watcher: None,
-        };
+        let mut inner = toolcage_supervisor::Supervisor::default();
+        inner.policy =
+            toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml")).unwrap();
+        inner.audit_path = unique_audit_path("token");
+        inner.session = "t".into();
+        inner.tier = toolcage_backend::Tier::Tier0;
+        inner.allow_unisolated = true;
+        let mut sup = TestSup(inner);
         let b = toolcage_broker::Broker::new();
         let mut budgets = toolcage_proxy::Budgets::default();
         let mut proxy = toolcage_proxy::Proxy::new().unwrap();
@@ -1264,6 +1264,9 @@ pub struct ServerProcess {
     child: std::process::Child,
 }
 
+/// Maximum response line size read from a child MCP server (1 MiB).
+const MAX_MCP_SERVER_LINE: usize = 1024 * 1024;
+
 impl ServerProcess {
     /// Spawn a new MCP server process, sandboxed via the supervisor.
     /// Returns the ServerProcess handle for communicating with the server.
@@ -1272,32 +1275,48 @@ impl ServerProcess {
         policy: &toolcage_policy::Policy,
         audit_path: &std::path::Path,
     ) -> anyhow::Result<Self> {
-        // Validate the server command first
-        check_server_cmd(command)?;
+        // Validate the server command against the caller's policy first.
+        check_server_cmd_with_policy(policy, command)?;
+
+        let session = format!("mcp-server-{}", std::process::id());
+        let ts_wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .to_string();
+        let request_hash =
+            toolcage_audit::hash_for("req", &serde_json::json!({ "command": command }));
+        let mut writer = toolcage_audit::Writer::open(audit_path)?;
+        writer.append(toolcage_audit::Event {
+            seq: 0,
+            ts_wall,
+            session: session.clone(),
+            actor: "host".into(),
+            action: "mcp.server.spawn".into(),
+            request_hash,
+            decision: "allow".into(),
+            rule_ids: vec!["mcp:server-spawn".into()],
+            token_rev_id: String::new(),
+            result: command[0].clone(),
+            bytes: 0,
+            claimed_by: "host".into(),
+            prev_hash: String::new(),
+            hash: String::new(),
+        })?;
 
         // Create a supervisor for the server process
-        let supervisor = toolcage_supervisor::Supervisor {
-            policy: policy.clone(),
-            audit_path: audit_path.to_path_buf(),
-            session: format!("mcp-server-{}", std::process::id()),
-            tier: toolcage_backend::Tier::Tier0,
-            backend: None,
-            allow_unisolated: true, // Server processes run unisolated in v0
-            cap_key: None,
-            token_rev_id: String::default(),
-            approval_queue: toolcage_approval::Queue::default(),
-            approval_queue_path: None,
-            policy_path: None,
-            hot_reload: false,
-            #[cfg(feature = "cedar")]
-            cedar_engine: None,
-            #[cfg(feature = "hot-reload")]
-            policy_watcher: None,
-        };
+        let mut supervisor = toolcage_supervisor::Supervisor::default();
+        supervisor.policy = policy.clone();
+        supervisor.audit_path = audit_path.to_path_buf();
+        supervisor.session = session;
+        supervisor.tier = toolcage_backend::Tier::Tier0;
+        supervisor.allow_unisolated = true; // Server processes run unisolated in v0
 
-        // Spawn the server process
+        // Spawn the server process with a scrubbed environment.
         let mut child = std::process::Command::new(&command[0])
             .args(&command[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1328,9 +1347,49 @@ impl ServerProcess {
         writeln!(stdin, "{}", request_str)?;
         stdin.flush()?;
 
-        // Read the response
-        let mut line = String::new();
-        self.stdout.read_line(&mut line)?;
+        // Read one response line bounded to MAX_MCP_SERVER_LINE bytes.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut oversized = false;
+        loop {
+            let available = self.stdout.fill_buf()?;
+            if available.is_empty() {
+                if oversized {
+                    anyhow::bail!("mcp server response exceeded {MAX_MCP_SERVER_LINE} bytes");
+                }
+                if buf.is_empty() {
+                    anyhow::bail!("mcp server closed stdout without response");
+                }
+                break;
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    if !oversized && buf.len() + i > MAX_MCP_SERVER_LINE {
+                        oversized = true;
+                    }
+                    if !oversized {
+                        buf.extend_from_slice(&available[..i]);
+                    }
+                    self.stdout.consume(i + 1);
+                    if oversized {
+                        anyhow::bail!("mcp server response exceeded {MAX_MCP_SERVER_LINE} bytes");
+                    }
+                    break;
+                }
+                None => {
+                    if !oversized {
+                        if buf.len() + available.len() > MAX_MCP_SERVER_LINE {
+                            oversized = true;
+                        } else {
+                            buf.extend_from_slice(available);
+                        }
+                    }
+                    let len = available.len();
+                    self.stdout.consume(len);
+                }
+            }
+        }
+        let line = String::from_utf8(buf)
+            .map_err(|_| anyhow::anyhow!("mcp server response is not valid UTF-8"))?;
         let response: serde_json::Value = serde_json::from_str(line.trim())?;
         Ok(response)
     }
@@ -1365,113 +1424,5 @@ impl ServerProcess {
 impl Drop for ServerProcess {
     fn drop(&mut self) {
         let _ = self.terminate();
-    }
-}
-
-/// TLS transport for remote MCP connections.
-/// Provides framed JSON-RPC over TLS with mutual authentication.
-#[cfg(feature = "tls")]
-pub mod tls {
-    use anyhow::Result;
-    use rustls::{Certificate, PrivateKey, ServerConfig, ServerConnection};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::Arc;
-
-    /// TLS transport configuration.
-    #[derive(Debug, Clone)]
-    pub struct TlsConfig {
-        /// Path to server certificate chain (PEM).
-        pub cert_path: String,
-        /// Path to server private key (PEM).
-        pub key_path: String,
-        /// Path to CA certificate for client verification (optional, for mTLS).
-        pub ca_path: Option<String>,
-        /// Address to bind to.
-        pub bind_addr: String,
-    }
-
-    /// Load TLS configuration from files.
-    pub fn load_tls_config(config: &TlsConfig) -> Result<Arc<ServerConfig>> {
-        let certs = load_certs(&config.cert_path)?;
-        let key = load_private_key(&config.key_path)?;
-
-        let mut server_config = ServerConfig::builder()
-            .with_safe_defaults()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
-
-        // Enable client certificate verification if CA path provided
-        if let Some(ca_path) = &config.ca_path {
-            let ca_certs = load_certs(ca_path)?;
-            let mut root_store = rustls::RootCertStore::empty();
-            for cert in ca_certs {
-                root_store.add(&cert)?;
-            }
-            server_config = ServerConfig::builder()
-                .with_safe_defaults()
-                .with_client_cert_verifier(Arc::new(
-                    rustls::server::AllowAnyAuthenticatedClient::new(root_store),
-                ))
-                .with_single_cert(
-                    load_certs(&config.cert_path)?,
-                    load_private_key(&config.key_path)?,
-                )?;
-        }
-
-        Ok(Arc::new(server_config))
-    }
-
-    fn load_certs(path: &str) -> Result<Vec<Certificate>> {
-        let data = std::fs::read(path)?;
-        let mut reader = BufReader::new(data.as_slice());
-        let certs = rustls_pemfile::certs(&mut reader)?
-            .into_iter()
-            .map(Certificate)
-            .collect();
-        Ok(certs)
-    }
-
-    fn load_private_key(path: &str) -> Result<PrivateKey> {
-        let data = std::fs::read(path)?;
-        let mut reader = BufReader::new(data.as_slice());
-        let keys = rustls_pemfile::pkcs8_private_keys(&mut reader)?;
-        if keys.is_empty() {
-            // Try PKCS#1 format
-            let data2 = std::fs::read(path)?;
-            let mut reader = BufReader::new(data2.as_slice());
-            let keys = rustls_pemfile::rsa_private_keys(&mut reader)?;
-            if keys.is_empty() {
-                return Err(anyhow::anyhow!("no private key found in {}", path));
-            }
-            Ok(PrivateKey(keys[0].clone()))
-        } else {
-            Ok(PrivateKey(keys[0].clone()))
-        }
-    }
-
-    /// Start a TLS listener for MCP connections.
-    /// The handler receives a TLS-wrapped stream that implements Read + Write.
-    pub fn start_tls_listener(
-        config: &TlsConfig,
-        tls_config: Arc<ServerConfig>,
-        mut handler: impl FnMut(rustls::StreamOwned<ServerConnection, TcpStream>) -> Result<()>
-            + Send
-            + 'static
-            + Clone,
-    ) -> Result<()> {
-        let listener = TcpListener::bind(&config.bind_addr)?;
-        for stream in listener.incoming() {
-            let stream = stream?;
-            let tls_config = tls_config.clone();
-            let mut handler = handler.clone();
-            std::thread::spawn(move || -> Result<()> {
-                let tls_stream = rustls::ServerConnection::new(tls_config)
-                    .map_err(|e| anyhow::anyhow!("TLS handshake failed: {}", e))?;
-                let stream = rustls::StreamOwned::new(tls_stream, stream);
-                handler(stream)
-            });
-        }
-        Ok(())
     }
 }
