@@ -1,6 +1,6 @@
 //! Tier 1 gVisor driver v1: real runsc exec.
 //!
-//! `exec(id, argv)` shells out to `runsc exec <id> -- <argv>`, streaming
+//! `exec(id, argv)` shells out to `runsc exec -- <id> <argv>`, streaming
 //! stdout/stderr with caps + timeout kill. `create()` builds an OCI bundle
 //! (config.json + rootfs), then `runsc create` + `runsc start`. `destroy()`
 //! runs `runsc kill` + `runsc delete`.
@@ -55,7 +55,7 @@ fn runsc_start_args(id: &str) -> Vec<String> {
 }
 
 fn runsc_exec_args(id: &str, argv: &[String]) -> Vec<String> {
-    let mut a = vec!["exec".into(), id.into(), "--".into()];
+    let mut a = vec!["exec".into(), "--".into(), id.into()];
     a.extend(argv.iter().cloned());
     a
 }
@@ -117,15 +117,22 @@ impl GvBackend {
                 // /proc first: maskedPaths/readonlyPaths below reference it,
                 // and the runtime expects the mount to exist.
                 { "destination": "/proc", "type": "proc", "source": "proc" },
-                { "destination": "/workspace", "type": "bind", "source": workspace, "options": ["rw", "rbind"] },
+                { "destination": "/workspace", "type": "bind", "source": workspace, "options": ["rw", "bind", "nosuid", "nodev"] },
             ],
             "linux": {
                 "namespaces": [
+                    { "type": "user" },
                     { "type": "pid" },
                     { "type": "ipc" },
                     { "type": "uts" },
                     { "type": "mount" },
                     { "type": "network" },
+                ],
+                "uidMappings": [
+                    { "containerID": 0, "hostID": 65534, "size": 1 },
+                ],
+                "gidMappings": [
+                    { "containerID": 0, "hostID": 65534, "size": 1 },
                 ],
                 "resources": {
                     // Deny-all: the rule must set all:true to mean "no device
@@ -145,7 +152,7 @@ impl GvBackend {
             "process": {
                 "user": { "uid": 0, "gid": 0 },
                 "args": INIT_ARGS,
-                "cwd": "/",
+                "cwd": "/workspace",
                 "terminal": false,
                 // Same fixed PATH the Tier 0 environment carries: bare-name
                 // argv resolves identically across tiers. runsc exec builds
@@ -163,6 +170,27 @@ impl GvBackend {
                 "noNewPrivileges": true,
             },
         })
+    }
+
+    /// Build an OCI bundle config.json for a full `SessionSpec`, adding PID,
+    /// memory, and CPU resource limits to the base `bundle_config`.
+    pub fn bundle_config_for_spec(spec: &SessionSpec, rootfs: &str) -> serde_json::Value {
+        let mut config = Self::bundle_config(&spec.id, rootfs, &spec.workspace);
+        if let Some(resources) = config["linux"]["resources"].as_object_mut() {
+            resources.insert("pids".into(), serde_json::json!({ "limit": 1024 }));
+            if spec.mem_mb > 0 {
+                let mem_bytes = spec.mem_mb.saturating_mul(1024 * 1024);
+                resources.insert("memory".into(), serde_json::json!({ "limit": mem_bytes }));
+            }
+            if spec.cpu_millis > 0 {
+                let quota_us = spec.cpu_millis.saturating_mul(100).max(1000);
+                resources.insert(
+                    "cpu".into(),
+                    serde_json::json!({ "quota": quota_us, "period": 100000 }),
+                );
+            }
+        }
+        config
     }
 
     fn bundle_dir(id: &str) -> PathBuf {
@@ -275,38 +303,71 @@ impl Backend for GvBackend {
             "runsc not installed; tier1 unavailable"
         );
         validate_id(&spec.id)?;
+        anyhow::ensure!(
+            !self.sessions.contains_key(&spec.id),
+            "session {} already exists",
+            spec.id
+        );
 
         let bundle_dir = Self::bundle_dir(&spec.id);
         let rootfs = Self::rootfs_dir();
+        anyhow::ensure!(
+            rootfs.is_dir(),
+            "gvisor rootfs directory missing: {}",
+            rootfs.display()
+        );
 
-        // Create bundle directory structure
-        std::fs::create_dir_all(bundle_dir.join("rootfs"))?;
-        std::fs::create_dir_all(bundle_dir.join("workspace"))?;
+        // Create bundle directory
+        std::fs::create_dir_all(&bundle_dir)?;
 
         // Write config.json
-        let config = Self::bundle_config(&spec.id, rootfs.to_str().unwrap_or(""), &spec.workspace);
+        let config = Self::bundle_config_for_spec(spec, rootfs.to_str().unwrap_or(""));
         let config_json = serde_json::to_string_pretty(&config)?;
-        std::fs::write(bundle_dir.join("config.json"), config_json)?;
+        if let Err(e) = std::fs::write(bundle_dir.join("config.json"), config_json) {
+            let _ = std::fs::remove_dir_all(&bundle_dir);
+            return Err(e.into());
+        }
 
-        // runsc create --bundle <dir> <id> (bundle is a flag; the id is the
-        // single positional — two positionals is a usage error upstream).
-        let status = Command::new(&self.runsc_path)
+        // runsc --network=none create --bundle <dir> <id> (bundle is a flag;
+        // the id is the single positional — two positionals is a usage error
+        // upstream).
+        let status = match Command::new(&self.runsc_path)
+            .arg("--network=none")
             .args(runsc_create_args(&spec.id, &bundle_dir))
             .status()
-            .context("runsc create failed")?;
-        anyhow::ensure!(status.success(), "runsc create exited with {status}");
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&bundle_dir);
+                return Err(e).context("runsc create failed");
+            }
+        };
+        if !status.success() {
+            let _ = std::fs::remove_dir_all(&bundle_dir);
+            anyhow::bail!("runsc create exited with {status}");
+        }
 
-        // runsc start <id>. If it fails, delete the container just created:
-        // a leaked container blocks re-creating the same id and keeps the
-        // sandbox alive.
-        let status = Command::new(&self.runsc_path)
+        // runsc start <id>. If it fails, delete the container just created and
+        // clean up the bundle directory: a leaked container blocks re-creating
+        // the same id and keeps the sandbox alive.
+        let status = match Command::new(&self.runsc_path)
             .args(runsc_start_args(&spec.id))
             .status()
-            .context("runsc start failed")?;
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = Command::new(&self.runsc_path)
+                    .args(runsc_delete_args(&spec.id))
+                    .status();
+                let _ = std::fs::remove_dir_all(&bundle_dir);
+                return Err(e).context("runsc start failed");
+            }
+        };
         if !status.success() {
             let _ = Command::new(&self.runsc_path)
                 .args(runsc_delete_args(&spec.id))
                 .status();
+            let _ = std::fs::remove_dir_all(&bundle_dir);
             anyhow::bail!("runsc start exited with {status}");
         }
 
@@ -337,6 +398,7 @@ impl Backend for GvBackend {
                 .context("runsc delete failed")?;
             if st.success() {
                 self.sessions.remove(id);
+                let _ = std::fs::remove_dir_all(Self::bundle_dir(id));
                 return Ok(());
             }
             last = Some(st);
@@ -348,6 +410,7 @@ impl Backend for GvBackend {
             last
         );
         self.sessions.remove(id);
+        let _ = std::fs::remove_dir_all(Self::bundle_dir(id));
         Ok(())
     }
 
@@ -366,7 +429,7 @@ impl Backend for GvBackend {
         anyhow::ensure!(self.sessions.contains_key(id), "session {id} not created");
         anyhow::ensure!(!argv.is_empty(), "empty argv");
 
-        // runsc exec <id> -- <argv...>
+        // runsc exec -- <id> <argv...>
         let mut cmd = Command::new(&self.runsc_path);
         cmd.args(runsc_exec_args(id, argv));
 
@@ -406,6 +469,21 @@ impl Backend for GvBackend {
                         let _ = Command::new(&self.runsc_path)
                             .args(runsc_kill_args(id))
                             .status();
+                        // Delete the killed container and remove the session so
+                        // subsequent calls do not hit a dead/zombie container.
+                        for _ in 0..20 {
+                            if matches!(
+                                Command::new(&self.runsc_path)
+                                    .args(runsc_delete_args(id))
+                                    .status(),
+                                Ok(s) if s.success()
+                            ) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        let _ = std::fs::remove_dir_all(Self::bundle_dir(id));
+                        self.sessions.remove(id);
                         timed_out = true;
                         break None;
                     }
@@ -424,10 +502,10 @@ impl Backend for GvBackend {
         let mut truncated = timed_out;
         let (stdout_buf, out_t) = rx_out
             .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_default();
+            .unwrap_or_else(|_| (Vec::new(), true));
         let (stderr_buf, err_t) = rx_err
             .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_default();
+            .unwrap_or_else(|_| (Vec::new(), true));
         truncated |= out_t | err_t;
 
         Ok(CommandResult {
@@ -508,35 +586,31 @@ pub mod oci {
         Ok(())
     }
 
-    /// Validate that the runsc version is compatible (>= 2024.01).
-    /// Returns Ok(version_string) if compatible, or an error if too old.
+    /// Validate that the runsc version is compatible (>= 2024).
+    /// Returns Ok(version_string) if compatible, or an error if unparseable or too old.
     pub fn check_runsc_version(version_output: &str) -> Result<String> {
-        let version = version_output.trim();
-        if version.is_empty() {
+        let first_line = version_output.trim().lines().next().unwrap_or("").trim();
+        if first_line.is_empty() {
             return Err(anyhow!("empty runsc version"));
         }
-        // Parse version like "runsc version 2024.01.0" or "2024.01.0"
-        let version_str = version.trim_start_matches("runsc version ").trim();
-        // Simple check: version should start with year.month
-        if !version_str
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_digit())
-            .unwrap_or(false)
-        {
-            return Err(anyhow!("unexpected version format: {}", version_str));
+        let v = first_line
+            .strip_prefix("runsc version ")
+            .unwrap_or(first_line)
+            .trim();
+        let num = v.strip_prefix("release-").unwrap_or(v);
+        let year_str = num
+            .get(..4)
+            .ok_or_else(|| anyhow!("unexpected version format: {v}"))?;
+        if !year_str.as_bytes().iter().all(u8::is_ascii_digit) {
+            return Err(anyhow!("unexpected version format: {v}"));
         }
-        // Extract year
-        let year = version_str.split('.').next().unwrap_or("");
-        if let Ok(y) = year.parse::<i32>() {
-            if y < 2024 {
-                return Err(anyhow!(
-                    "runsc version {} is too old (minimum 2024.01)",
-                    version_str
-                ));
-            }
+        let year: u32 = year_str
+            .parse()
+            .map_err(|_| anyhow!("unexpected version format: {v}"))?;
+        if year < 2024 {
+            return Err(anyhow!("runsc version {v} is too old (minimum 2024)"));
         }
-        Ok(version_str.to_string())
+        Ok(v.to_string())
     }
 }
 
@@ -582,7 +656,6 @@ impl GvBackend {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -604,8 +677,8 @@ mod tests {
         let argv = vec!["ls".to_string(), "hello".to_string()];
         let args = runsc_exec_args(id, &argv);
         assert_eq!(args[0], "exec");
-        assert_eq!(args[1], id);
-        assert_eq!(args[2], "--");
+        assert_eq!(args[1], "--");
+        assert_eq!(args[2], id);
         assert_eq!(args[3..].to_vec(), argv);
     }
 
@@ -704,6 +777,91 @@ mod tests {
         assert_eq!(manifest_json["version"], "1.0");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundle_config_hardening_userns_cwd_and_mount_opts() {
+        let bundle = GvBackend::bundle_config("test-session", "/rootfs", "/tmp/ws");
+        assert!(oci::validate_config(&bundle).is_ok());
+        assert_eq!(bundle["process"]["cwd"], "/workspace");
+        assert_eq!(bundle["process"]["user"]["uid"], 0);
+        assert_eq!(bundle["process"]["user"]["gid"], 0);
+
+        let namespaces = bundle["linux"]["namespaces"].as_array().unwrap();
+        assert!(
+            namespaces.iter().any(|ns| ns["type"] == "user"),
+            "user namespace must be configured"
+        );
+        assert_eq!(bundle["linux"]["uidMappings"][0]["containerID"], 0);
+        assert_eq!(bundle["linux"]["uidMappings"][0]["hostID"], 65534);
+        assert_eq!(bundle["linux"]["uidMappings"][0]["size"], 1);
+        assert_eq!(bundle["linux"]["gidMappings"][0]["containerID"], 0);
+        assert_eq!(bundle["linux"]["gidMappings"][0]["hostID"], 65534);
+        assert_eq!(bundle["linux"]["gidMappings"][0]["size"], 1);
+
+        let mounts = bundle["mounts"].as_array().unwrap();
+        let ws = mounts
+            .iter()
+            .find(|m| m["destination"] == "/workspace")
+            .expect("workspace mount missing");
+        let opts: Vec<&str> = ws["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(opts, ["rw", "bind", "nosuid", "nodev"]);
+    }
+
+    #[test]
+    fn bundle_config_for_spec_applies_resource_limits() {
+        let spec = SessionSpec {
+            id: "spec-limits".into(),
+            tier: Tier::Tier1,
+            mem_mb: 512,
+            cpu_millis: 500,
+            workspace_mb: 0,
+            workspace: "/tmp/ws".into(),
+        };
+        let cfg = GvBackend::bundle_config_for_spec(&spec, "/rootfs");
+        assert!(oci::validate_config(&cfg).is_ok());
+        assert_eq!(cfg["linux"]["resources"]["pids"]["limit"], 1024);
+        assert_eq!(
+            cfg["linux"]["resources"]["memory"]["limit"],
+            512u64 * 1024 * 1024
+        );
+        assert_eq!(cfg["linux"]["resources"]["cpu"]["quota"], 50_000);
+        assert_eq!(cfg["linux"]["resources"]["cpu"]["period"], 100_000);
+
+        // Zero memory/cpu omits optional memory/cpu limit objects while keeping pids limit.
+        let unlimited = SessionSpec {
+            id: "spec-unlimited".into(),
+            tier: Tier::Tier1,
+            mem_mb: 0,
+            cpu_millis: 0,
+            workspace_mb: 0,
+            workspace: "/tmp/ws".into(),
+        };
+        let cfg_unlim = GvBackend::bundle_config_for_spec(&unlimited, "/rootfs");
+        assert_eq!(cfg_unlim["linux"]["resources"]["pids"]["limit"], 1024);
+        assert!(cfg_unlim["linux"]["resources"].get("memory").is_none());
+        assert!(cfg_unlim["linux"]["resources"].get("cpu").is_none());
+    }
+
+    #[test]
+    fn check_runsc_version_parses_release_and_rejects_old_or_invalid() {
+        let ok_release =
+            oci::check_runsc_version("runsc version release-20240812.0\nspec: 1.1.0-rc.1").unwrap();
+        assert_eq!(ok_release, "release-20240812.0");
+
+        let ok_dotted = oci::check_runsc_version("runsc version 2024.01.0").unwrap();
+        assert_eq!(ok_dotted, "2024.01.0");
+
+        assert!(oci::check_runsc_version("2020-old").is_err());
+        assert!(oci::check_runsc_version("runsc version release-20231231.0").is_err());
+        assert!(oci::check_runsc_version("runsc version dev").is_err());
+        assert!(oci::check_runsc_version("202").is_err());
+        assert!(oci::check_runsc_version("").is_err());
     }
 }
 

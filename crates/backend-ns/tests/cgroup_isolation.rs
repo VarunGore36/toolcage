@@ -1,23 +1,17 @@
 use toolcage_backend::{Backend, SessionSpec, Tier};
-use toolcage_backend_ns::NsBackend;
-
-fn cgroup_available() -> bool {
-    std::path::Path::new("/sys/fs/cgroup").is_dir()
-        && std::fs::metadata("/sys/fs/cgroup")
-            .map(|m| !m.permissions().readonly())
-            .unwrap_or(false)
-}
+use toolcage_backend_ns::{cgroup_writable, NsBackend};
 
 #[test]
 fn cgroup_mount_creates_directory() {
-    if !cgroup_available() {
+    if !cgroup_writable() {
         eprintln!("skip: cgroup fs not available or read-only");
         return;
     }
-    let dir = std::env::temp_dir().join("tc-cgroup-mount-test");
+    let dir = std::env::temp_dir().join(format!("tc-cgroup-mount-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let session_id = format!("test-cgroup-mount-{}", std::process::id());
     let spec = SessionSpec {
-        id: "test-session-final-v2".into(),
+        id: session_id.clone(),
         tier: Tier::Tier0,
         mem_mb: 1024,
         cpu_millis: 500,
@@ -26,21 +20,25 @@ fn cgroup_mount_creates_directory() {
     };
     let mut backend = NsBackend::new();
     if backend.create(&spec).is_ok() {
-        let cgroup_dir = std::path::Path::new("/sys/fs/cgroup/toolcage/test-session-final-v2");
-        assert!(cgroup_dir.exists());
+        let cgroup_dir_v2 =
+            std::path::PathBuf::from(format!("/sys/fs/cgroup/toolcage/{session_id}"));
+        let cgroup_dir_v1 =
+            std::path::PathBuf::from(format!("/sys/fs/cgroup/ns/toolcage/{session_id}"));
+        assert!(cgroup_dir_v2.exists() || cgroup_dir_v1.exists());
+        backend.destroy(&session_id).unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn destroy_cleans_up_cgroup_directory() {
-    if !cgroup_available() {
+    if !cgroup_writable() {
         eprintln!("skip: cgroup fs not available or read-only");
         return;
     }
     let dir = std::env::temp_dir().join(format!("tc-cgroup-destroy-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let session_id = "destroy-test-session".to_string();
+    let session_id = format!("destroy-test-session-{}", std::process::id());
     let spec = SessionSpec {
         id: session_id.clone(),
         tier: Tier::Tier0,
@@ -53,8 +51,8 @@ fn destroy_cleans_up_cgroup_directory() {
     backend.create(&spec).unwrap();
 
     // Verify cgroup directory exists after create (check both v1 and v2 paths)
-    let cgroup_dir_v1 = format!("/sys/fs/cgroup/ns/toolcage/{}", session_id);
-    let cgroup_dir_v2 = format!("/sys/fs/cgroup/toolcage/{}", session_id);
+    let cgroup_dir_v1 = format!("/sys/fs/cgroup/ns/toolcage/{session_id}");
+    let cgroup_dir_v2 = format!("/sys/fs/cgroup/toolcage/{session_id}");
     let cgroup_dir = if std::path::Path::new(&cgroup_dir_v2).exists() {
         cgroup_dir_v2.clone()
     } else {
@@ -83,14 +81,15 @@ fn destroy_cleans_up_cgroup_directory() {
 
 #[test]
 fn cpu_limit_applied_in_cgroup() {
-    if !cgroup_available() {
+    if !cgroup_writable() {
         eprintln!("skip: cgroup fs not available or read-only");
         return;
     }
-    let dir = std::env::temp_dir().join("tc-cgroup-cpu-test");
+    let dir = std::env::temp_dir().join(format!("tc-cgroup-cpu-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let session_id = format!("test-cgroup-cpu-{}", std::process::id());
     let spec = SessionSpec {
-        id: "test-session-final-v2".into(),
+        id: session_id.clone(),
         tier: Tier::Tier0,
         mem_mb: 0,
         cpu_millis: 500,
@@ -99,22 +98,27 @@ fn cpu_limit_applied_in_cgroup() {
     };
     let mut backend = NsBackend::new();
     if backend.create(&spec).is_ok() {
-        let cgroup_dir = std::path::Path::new("/sys/fs/cgroup/toolcage/test-session-final-v2");
-        assert!(cgroup_dir.is_dir());
+        let cgroup_dir_v2 =
+            std::path::PathBuf::from(format!("/sys/fs/cgroup/toolcage/{session_id}"));
+        let cgroup_dir_v1 =
+            std::path::PathBuf::from(format!("/sys/fs/cgroup/ns/toolcage/{session_id}"));
+        assert!(cgroup_dir_v2.is_dir() || cgroup_dir_v1.is_dir());
+        backend.destroy(&session_id).unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn memory_limit_applied_in_cgroup() {
-    if !cgroup_available() {
+    if !cgroup_writable() {
         eprintln!("skip: cgroup fs not available or read-only");
         return;
     }
-    let dir = std::env::temp_dir().join("tc-cgroup-mem-test");
+    let dir = std::env::temp_dir().join(format!("tc-cgroup-mem-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let session_id = format!("test-cgroup-mem-{}", std::process::id());
     let spec = SessionSpec {
-        id: "test-session-final-v2".into(),
+        id: session_id.clone(),
         tier: Tier::Tier0,
         mem_mb: 1024,
         cpu_millis: 0,
@@ -123,8 +127,12 @@ fn memory_limit_applied_in_cgroup() {
     };
     let mut backend = NsBackend::new();
     if backend.create(&spec).is_ok() {
-        let cgroup_dir = std::path::Path::new("/sys/fs/cgroup/toolcage/test-session-final-v2");
-        assert!(cgroup_dir.is_dir());
+        let cgroup_dir_v2 =
+            std::path::PathBuf::from(format!("/sys/fs/cgroup/toolcage/{session_id}"));
+        let cgroup_dir_v1 =
+            std::path::PathBuf::from(format!("/sys/fs/cgroup/ns/toolcage/{session_id}"));
+        assert!(cgroup_dir_v2.is_dir() || cgroup_dir_v1.is_dir());
+        backend.destroy(&session_id).unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

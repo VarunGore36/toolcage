@@ -68,13 +68,12 @@ use libc::{
 };
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::os::unix::io::{AsRawFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::io::{AsRawFd, IntoRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use nix::fcntl::{open, OFlag};
-use nix::sys::stat::Mode;
+use nix::fcntl::OFlag;
 use nix::unistd::{close, fork, pipe2, ForkResult};
 use std::fs::create_dir_all;
 use std::io::Write;
@@ -89,15 +88,63 @@ const OUTPUT_CAP: usize = 1024 * 1024;
 /// open after the workload exits: the drain gives up instead of hanging.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Check if the cgroup hierarchy is writable by probing for write access
-/// to /sys/fs/cgroup. Returns false if cgroups are not available or not
-/// writable (e.g., on systems without cgroup support or in containers
-/// without cgroup delegation).
+/// Validate a session ID before using it as a cgroup path component.
+/// Rejects empty strings, overly long IDs, path separators/traversal, and
+/// leading hyphens.
+fn validate_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && id.len() <= 64,
+        "invalid session id {id:?}: must be 1..=64 bytes"
+    );
+    anyhow::ensure!(
+        id.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+        "invalid session id {id:?}: use [A-Za-z0-9._-] only"
+    );
+    anyhow::ensure!(
+        !id.starts_with('-'),
+        "invalid session id {id:?}: must not start with '-'"
+    );
+    anyhow::ensure!(id != "." && id != "..", "invalid session id {id:?}");
+    Ok(())
+}
+
+/// Validate a cgroup controller name before using it as a path component.
+fn validate_controller(controller: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !controller.is_empty() && controller.len() <= 64,
+        "invalid cgroup controller {controller:?}: must be 1..=64 bytes"
+    );
+    anyhow::ensure!(
+        controller
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+        "invalid cgroup controller {controller:?}: use [A-Za-z0-9._-] only"
+    );
+    anyhow::ensure!(
+        !controller.starts_with('-'),
+        "invalid cgroup controller {controller:?}: must not start with '-'"
+    );
+    anyhow::ensure!(
+        controller != "." && controller != "..",
+        "invalid cgroup controller {controller:?}"
+    );
+    Ok(())
+}
+
+/// Check if the cgroup hierarchy is writable by probing for actual write
+/// access (`W_OK`) on `/sys/fs/cgroup/toolcage` (if it exists as a directory)
+/// or `/sys/fs/cgroup`. Returns false if cgroups are not available or not
+/// writable by the current user.
 pub fn cgroup_writable() -> bool {
-    std::path::Path::new("/sys/fs/cgroup").is_dir()
-        && std::fs::metadata("/sys/fs/cgroup")
-            .map(|m| !m.permissions().readonly())
-            .unwrap_or(false)
+    let probe = if Path::new("/sys/fs/cgroup/toolcage").is_dir() {
+        CStr::from_bytes_with_nul(b"/sys/fs/cgroup/toolcage\0").unwrap()
+    } else if Path::new("/sys/fs/cgroup").is_dir() {
+        CStr::from_bytes_with_nul(b"/sys/fs/cgroup\0").unwrap()
+    } else {
+        return false;
+    };
+    unsafe { libc::access(probe.as_ptr(), libc::W_OK) == 0 }
 }
 
 /// Detect whether the host is using cgroup2 unified hierarchy.
@@ -109,29 +156,116 @@ fn cgroup2_available() -> bool {
 /// Supports both cgroup v1 (/sys/fs/cgroup/<controller>/toolcage/<id>) and
 /// cgroup v2 (/sys/fs/cgroup/toolcage/<id>) unified hierarchy.
 /// Returns the cgroup directory path.
-fn cgroup_mount(controller: &str, id: &str) -> anyhow::Result<std::path::PathBuf> {
-    let path = if cgroup2_available() {
-        // cgroup2 unified hierarchy: single hierarchy, no controller subdirectory
-        format!("/sys/fs/cgroup/toolcage/{}", id)
+fn cgroup_mount(controller: &str, id: &str) -> anyhow::Result<PathBuf> {
+    validate_controller(controller)?;
+    validate_id(id)?;
+    if cgroup2_available() {
+        // cgroup2 unified hierarchy: create /sys/fs/cgroup/toolcage, delegate
+        // controllers individually, then create the per-session leaf.
+        let root = Path::new("/sys/fs/cgroup");
+        let parent = Path::new("/sys/fs/cgroup/toolcage");
+        create_dir_all(parent)?;
+        for ctrl in ["+cpu", "+memory", "+pids"] {
+            let _ = cgroup_write(root, "cgroup.subtree_control", ctrl);
+            let _ = cgroup_write(parent, "cgroup.subtree_control", ctrl);
+        }
+        let path = parent.join(id);
+        create_dir_all(&path)?;
+        Ok(path)
     } else {
         // cgroup v1: controller-specific subdirectory
-        format!("/sys/fs/cgroup/{}/toolcage/{}", controller, id)
-    };
-    create_dir_all(&path)?;
-    Ok(path.into())
+        let path = PathBuf::from(format!("/sys/fs/cgroup/{controller}/toolcage/{id}"));
+        create_dir_all(&path)?;
+        Ok(path)
+    }
 }
 
 /// Write a value to a cgroup file.
 fn cgroup_write(path: &Path, file: &str, value: &str) -> anyhow::Result<()> {
-    let f = format!("{}/{}", path.display(), file);
-    let mut f = std::fs::File::create(&f)?;
-    write!(&mut f, "{}", value)?;
+    let mut f = std::fs::File::create(path.join(file))?;
+    write!(f, "{value}")?;
     Ok(())
 }
 
 /// Write a cgroup "max" value (e.g., cpu.max, memory.max).
 fn cgroup_write_max(path: &Path, file: &str, value: &str) -> anyhow::Result<()> {
     cgroup_write(path, file, value)
+}
+
+/// Create and configure the session cgroup (v2 unified or v1 hierarchy) with
+/// CPU, memory, swap, PID, and OOM-group limits derived from `spec`.
+fn setup_session_cgroup(spec: &SessionSpec) -> anyhow::Result<PathBuf> {
+    let cgroup_dir = cgroup_mount("ns", &spec.id)?;
+    if cgroup2_available() {
+        if spec.cpu_millis == 0 {
+            if cgroup_dir.join("cpu.max").exists() {
+                cgroup_write_max(&cgroup_dir, "cpu.max", "max")?;
+            }
+        } else {
+            let quota_us = spec
+                .cpu_millis
+                .checked_mul(100)
+                .ok_or_else(|| anyhow::anyhow!("cpu_millis overflow"))?
+                .max(1000);
+            cgroup_write_max(&cgroup_dir, "cpu.max", &format!("{quota_us} 100000"))?;
+        }
+
+        if spec.mem_mb == 0 {
+            if cgroup_dir.join("memory.max").exists() {
+                cgroup_write_max(&cgroup_dir, "memory.max", "max")?;
+            }
+        } else {
+            let bytes = spec
+                .mem_mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| anyhow::anyhow!("mem_mb overflow"))?;
+            cgroup_write_max(&cgroup_dir, "memory.max", &bytes.to_string())?;
+            if cgroup_dir.join("memory.swap.max").exists() {
+                cgroup_write(&cgroup_dir, "memory.swap.max", "0")?;
+            }
+        }
+
+        if cgroup_dir.join("pids.max").exists() {
+            cgroup_write_max(&cgroup_dir, "pids.max", "1024")?;
+        }
+        if cgroup_dir.join("memory.oom.group").exists() {
+            cgroup_write(&cgroup_dir, "memory.oom.group", "1")?;
+        }
+    } else {
+        if spec.cpu_millis > 0 {
+            let quota_us = spec
+                .cpu_millis
+                .checked_mul(100)
+                .ok_or_else(|| anyhow::anyhow!("cpu_millis overflow"))?
+                .max(1000);
+            if cgroup_dir.join("cpu.cfs_period_us").exists() {
+                cgroup_write(&cgroup_dir, "cpu.cfs_period_us", "100000")?;
+            }
+            if cgroup_dir.join("cpu.cfs_quota_us").exists() {
+                cgroup_write(&cgroup_dir, "cpu.cfs_quota_us", &quota_us.to_string())?;
+            }
+        }
+        if spec.mem_mb > 0 {
+            let bytes = spec
+                .mem_mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| anyhow::anyhow!("mem_mb overflow"))?;
+            if cgroup_dir.join("memory.limit_in_bytes").exists() {
+                cgroup_write(&cgroup_dir, "memory.limit_in_bytes", &bytes.to_string())?;
+            }
+            if cgroup_dir.join("memory.memsw.limit_in_bytes").exists() {
+                cgroup_write(
+                    &cgroup_dir,
+                    "memory.memsw.limit_in_bytes",
+                    &bytes.to_string(),
+                )?;
+            }
+        }
+        if cgroup_dir.join("pids.max").exists() {
+            cgroup_write_max(&cgroup_dir, "pids.max", "1024")?;
+        }
+    }
+    Ok(cgroup_dir)
 }
 
 // x86_64 syscalls denied by the seccomp filter, named via libc's SYS_*
@@ -161,6 +295,7 @@ const BLOCKED_SYSCALLS: &[c_int] = &[
     libc::SYS_fork as c_int,
     libc::SYS_vfork as c_int,
     libc::SYS_ptrace as c_int,
+    libc::SYS_mknod as c_int,
     libc::SYS_pivot_root as c_int,
     // The old table claimed chroot was blocked while actually listing 61
     // (wait4). Block the real number: chroot would let the workload rebuild
@@ -176,7 +311,12 @@ const BLOCKED_SYSCALLS: &[c_int] = &[
     libc::SYS_iopl as c_int,
     libc::SYS_ioperm as c_int,
     libc::SYS_init_module as c_int,
+    libc::SYS_delete_module as c_int,
     libc::SYS_kexec_load as c_int,
+    libc::SYS_add_key as c_int,
+    libc::SYS_request_key as c_int,
+    libc::SYS_keyctl as c_int,
+    libc::SYS_mknodat as c_int,
     libc::SYS_unshare as c_int,
     libc::SYS_accept4 as c_int,
     libc::SYS_epoll_create1 as c_int,
@@ -207,14 +347,20 @@ const BLOCKED_SYSCALLS: &[c_int] = &[
     // with the rest of the API; the mount API coverage the header always
     // claimed is now real.
     libc::SYS_mount_setattr as c_int,
+    libc::SYS_process_vm_readv as c_int,
     libc::SYS_process_vm_writev as c_int,
     libc::SYS_finit_module as c_int,
     libc::SYS_kexec_file_load as c_int,
     libc::SYS_bpf as c_int,
     libc::SYS_userfaultfd as c_int,
     libc::SYS_io_uring_setup as c_int,
+    libc::SYS_io_uring_enter as c_int,
+    libc::SYS_io_uring_register as c_int,
     libc::SYS_clone3 as c_int,
 ];
+
+#[cfg(not(target_arch = "x86_64"))]
+const BLOCKED_SYSCALLS: &[c_int] = &[];
 
 /// `AUDIT_ARCH_X86_64` (`EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`).
 #[cfg(target_arch = "x86_64")]
@@ -254,6 +400,7 @@ const LANDLOCK_FS_MAKE_BLOCK: u64 = 1 << 11;
 const LANDLOCK_FS_MAKE_SYM: u64 = 1 << 12;
 const LANDLOCK_FS_REFER: u64 = 1 << 13;
 const LANDLOCK_FS_TRUNCATE: u64 = 1 << 14;
+const LANDLOCK_FS_IOCTL_DEV: u64 = 1 << 15;
 
 // Mirrors struct landlock_ruleset_attr on this host's headers (ABI-6+
 // layout: handled_access_fs, handled_access_net, scoped; no handled_abi).
@@ -496,17 +643,17 @@ fn landlock_abi() -> i32 {
 
 /// fs access rights the running Landlock ABI can be asked to handle.
 ///
-/// Refer arrived in ABI 2 and truncate in ABI 5. A kernel that does not know
-/// a right REJECTS a ruleset claiming it (E2BIG), so a fixed ABI-6 mask on an
-/// ABI-2 kernel failed create_ruleset outright and Tier 0 refused to run at
-/// all — on a host whose Landlock is real, just older. The handled mask now
-/// matches the running ABI, and the rules grant only handled rights.
+/// Refer arrived in ABI 2, truncate in ABI 3, and ioctl_dev in ABI 5. A kernel
+/// that does not know a right REJECTS a ruleset claiming it (E2BIG/EINVAL), so
+/// the handled mask matches the running ABI and the rules grant only handled
+/// rights.
 ///
 /// Rights ABOVE the running ABI are not restrictable there (Landlock bounds
-/// only what it is asked to bound): on ABI 1, refer/truncate are
+/// only what it is asked to bound): on ABI 1, refer/truncate/ioctl_dev are
 /// unrestricted. That is the kernel's own limit and is listed in the README
 /// known-limits alongside the seccomp blocklist gaps. Landlock being ABSENT
 /// (abi < 1) is different and still refuses to run.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn handled_fs_rights(abi: i32) -> u64 {
     if abi < 1 {
         return 0;
@@ -527,8 +674,11 @@ fn handled_fs_rights(abi: i32) -> u64 {
     if abi >= 2 {
         r |= LANDLOCK_FS_REFER;
     }
-    if abi >= 5 {
+    if abi >= 3 {
         r |= LANDLOCK_FS_TRUNCATE;
+    }
+    if abi >= 5 {
+        r |= LANDLOCK_FS_IOCTL_DEV;
     }
     r
 }
@@ -568,13 +718,14 @@ impl Backend for NsBackend {
     fn capabilities(&self) -> toolcage_backend::TierCaps {
         toolcage_backend::TierCaps {
             separate_kernel: false, // shared host kernel — documented limit
-            syscall_filter: true,
+            syscall_filter: seccomp_works(),
             fs_mount_enforced: true,
             net_vsock_only: false, // veth+firewall-style, not vsock
             snapshot_pool: false,
         }
     }
     fn create(&mut self, spec: &SessionSpec) -> anyhow::Result<()> {
+        validate_id(&spec.id)?;
         anyhow::ensure!(
             spec.tier == Tier::Tier0,
             "tier0 backend cannot honor {:?}",
@@ -589,7 +740,7 @@ impl Backend for NsBackend {
             "tier0 namespace stack unavailable on this host (needs userns+mount/net/ipc/pid/uts); tier0 cannot isolate"
         );
         anyhow::ensure!(
-            landlock_abi() >= 0,
+            landlock_abi() >= 1,
             "landlock unavailable on this host; tier0 refuses to run without the fs boundary"
         );
         // Verify cgroup v1/v2 hierarchy is writable before creating the session.
@@ -598,18 +749,25 @@ impl Backend for NsBackend {
             cgroup_writable(),
             "cgroup hierarchy not writable on this host; tier0 cannot enforce resource limits without cgroups"
         );
+        setup_session_cgroup(spec)?;
         self.sessions.insert(spec.id.clone(), spec.clone());
         Ok(())
     }
     fn destroy(&mut self, id: &str) -> anyhow::Result<()> {
-        self.sessions.remove(id);
-        // Clean up cgroup directory for the session (match cgroup_mount logic)
+        validate_id(id)?;
+        if self.sessions.remove(id).is_none() {
+            return Ok(());
+        }
+        // Clean up cgroup directory for the session (match cgroup_mount logic).
+        // Use remove_dir (rmdir), NOT remove_dir_all, which fails EPERM trying
+        // to unlink kernfs control files inside a cgroup directory.
         let cgroup_dir = if cgroup2_available() {
-            format!("/sys/fs/cgroup/toolcage/{}", id)
+            PathBuf::from(format!("/sys/fs/cgroup/toolcage/{id}"))
         } else {
-            format!("/sys/fs/cgroup/ns/toolcage/{}", id)
+            PathBuf::from(format!("/sys/fs/cgroup/ns/toolcage/{id}"))
         };
-        let _ = std::fs::remove_dir_all(&cgroup_dir);
+        let _ = cgroup_write(&cgroup_dir, "cgroup.kill", "1");
+        let _ = std::fs::remove_dir(&cgroup_dir);
         Ok(())
     }
     fn exec(
@@ -619,6 +777,7 @@ impl Backend for NsBackend {
         timeout_secs: u64,
         cap: usize,
     ) -> anyhow::Result<CommandResult> {
+        validate_id(id)?;
         let spec = self
             .sessions
             .get(id)
@@ -634,6 +793,7 @@ fn isolated_exec(
     timeout_secs: u64,
     cap: usize,
 ) -> anyhow::Result<CommandResult> {
+    validate_id(&spec.id)?;
     if argv.is_empty() {
         anyhow::bail!("empty argv");
     }
@@ -711,46 +871,10 @@ fn isolated_exec(
     // why this has to be a clone() and not fork()+unshare(). CLONE_NEWPID
     // makes the child PID 1 of the new PID namespace, so the workload really
     // runs inside it; the previous shape ran it in the host PID namespace.
-    // Cgroup: create session cgroup and set resource limits before fork
-    let cgroup_dir = cgroup_mount("ns", &spec.id)?;
-    cgroup_write_max(
-        &cgroup_dir,
-        "cpu.max",
-        &format!("{}", spec.cpu_millis * 1000),
-    )?;
-    // On cgroup v1, also set cpu.cfs_quota_us/cpu.cfs_period_us for hard throttling.
-    // On cgroup v2, cpu.max above is sufficient.
-    if spec.cpu_millis > 0 && !cgroup2_available() {
-        let quota = spec.cpu_millis * 1000; // microseconds per period
-        let period = 100000; // 100ms default CFS period
-        let _ = cgroup_write(&cgroup_dir, "cpu.cfs_quota_us", &quota.to_string());
-        let _ = cgroup_write(&cgroup_dir, "cpu.cfs_period_us", &period.to_string());
-    }
-    cgroup_write_max(
-        &cgroup_dir,
-        "memory.max",
-        &format!("{}", spec.mem_mb * 1024 * 1024),
-    )?;
-    // Set memory swap limit: on cgroup v2 use memory.swap.max, on v1 use memory.memsw.limit_in_bytes
-    if spec.mem_mb > 0 {
-        let swap_bytes = spec.mem_mb * 1024 * 1024; // same as memory limit for swap
-        if cgroup2_available() {
-            let _ = cgroup_write(&cgroup_dir, "memory.swap.max", &swap_bytes.to_string());
-        } else {
-            let _ = cgroup_write(
-                &cgroup_dir,
-                "memory.memsw.limit_in_bytes",
-                &swap_bytes.to_string(),
-            );
-        }
-    }
-    cgroup_write_max(&cgroup_dir, "pids.max", "1024")?;
-    // Enable OOM group so the entire cgroup is killed on OOM, not just one process
-    cgroup_write(&cgroup_dir, "memory.oom.group", "1")?;
+    // Cgroup: create session cgroup and set resource limits before fork.
+    let cgroup_dir = setup_session_cgroup(spec)?;
 
     let child_raw = clone_all_namespaces()?;
-    // Add child to cgroup so limits apply
-    cgroup_write(&cgroup_dir, "cgroup.procs", &child_raw.to_string())?;
 
     match child_raw {
         // --- PARENT: nonzero = the child's pid ---
@@ -765,15 +889,19 @@ fn isolated_exec(
             // permanently open intent in the audit log). Every failure here
             // therefore SIGKILLs and reaps the child first.
             let setup = (|| -> anyhow::Result<()> {
+                // Attach the child to the session cgroup from the parent only,
+                // inside the fail-closed setup block so any failure triggers
+                // kill_and_reap(child_raw).
+                cgroup_write(&cgroup_dir, "cgroup.procs", &pid.to_string())
+                    .context("add child to cgroup.procs")?;
+
                 close(out_w)?;
                 close(err_w)?;
                 close(ready_w)?;
                 close(go_r)?;
 
                 // Wait until the child has created its user namespace.
-                let mut b = [0u8; 1];
-                let n =
-                    unsafe { libc::read(ready_r.as_raw_fd(), b.as_mut_ptr() as *mut c_void, 1) };
+                let n = read_one_retry(ready_r.as_raw_fd());
                 anyhow::ensure!(n == 1, "child did not signal readiness");
 
                 // Rootless uid/gid map: the parent writes the child's maps.
@@ -812,8 +940,7 @@ fn isolated_exec(
             }
 
             // Child may now become root (inside its own user namespace only).
-            let n =
-                unsafe { libc::write(go_w.as_raw_fd(), &[1u8] as *const u8 as *const c_void, 1) };
+            let n = write_one_retry(go_w.as_raw_fd());
             if n != 1 {
                 // Without the go signal the workload must not start at all.
                 kill_and_reap(child_raw);
@@ -896,36 +1023,53 @@ fn isolated_exec(
             close(ready_r).ok();
             close(go_w).ok();
 
-            // Open /dev/null NOW, before Landlock: the fs ruleset below grants
-            // only /workspace and the read-only system dirs, so /dev/null would
-            // be unopenable after restrict_self. Kept as a raw fd for the
-            // dup2(STDIN_FILENO) near execve — the workload's stdin must never
-            // be the caller's (in the MCP deployment that is the guest's own
-            // JSON-RPC stream).
-            #[allow(clippy::manual_c_str_literals)]
-            let devnull = unsafe {
-                libc::open(
-                    b"/dev/null".as_ptr() as *const libc::c_char,
-                    libc::O_RDONLY | libc::O_CLOEXEC,
-                )
-            };
+            let ready_w_fd = ready_w.into_raw_fd();
+            let go_r_fd = go_r.into_raw_fd();
 
             // 1. The namespace stack is already in place: clone_all_namespaces()
             // created us inside user + mount + net + ipc + pid + uts in a
             // single call. CLONE_NEWPID is what makes this process init of the
             // new PID namespace — everything the workload spawns stays in it,
             // and killing us (timeout) takes the whole namespace down with it.
-            let _ = unsafe {
-                libc::write(ready_w.as_raw_fd(), &[1u8] as *const u8 as *const c_void, 1)
-            };
-            let mut b = [0u8; 1];
-            let n = unsafe { libc::read(go_r.as_raw_fd(), b.as_mut_ptr() as *mut c_void, 1) };
+            let _ = write_one_retry(ready_w_fd);
+            let n = read_one_retry(go_r_fd);
+            unsafe {
+                libc::close(ready_w_fd);
+                libc::close(go_r_fd);
+            }
             if n != 1 {
                 // The parent never released us (setup failed or the parent
                 // died). Refuse to run the workload unsupervised — no
                 // supervisor, no timeout, no output capture would apply.
                 child_die(126, b"toolcage: go signal missing; refusing to run");
             }
+
+            // Wire stdout/stderr capture pipes immediately after the go
+            // handshake so every subsequent child_die(123/124/125/126) message
+            // is captured in CommandResult.stderr rather than leaking to host
+            // stderr. Relocate any raw fd < 3 above stdio first so dup2 cannot
+            // clobber a peer fd.
+            let out_w_fd = relocate_above_stdio(out_w.into_raw_fd());
+            let err_w_fd = relocate_above_stdio(err_w.into_raw_fd());
+            dup2_stdio(out_w_fd, STDOUT_FILENO);
+            dup2_stdio(err_w_fd, STDERR_FILENO);
+
+            // Open /dev/null NOW, before Landlock: the fs ruleset below grants
+            // only /workspace and the read-only system dirs, so /dev/null would
+            // be unopenable after restrict_self. Stdin must never inherit the
+            // caller's fd 0 (in the MCP deployment that is the guest's own
+            // JSON-RPC stream).
+            let devnull = unsafe {
+                libc::open(
+                    CStr::from_bytes_with_nul(b"/dev/null\0").unwrap().as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                )
+            };
+            if devnull < 0 {
+                child_die(126, b"toolcage: open /dev/null failed");
+            }
+            dup2_stdio(devnull, STDIN_FILENO);
+
             // Root inside this namespace only (uid/gid maps written by the
             // parent during the handshake above).
             //
@@ -949,55 +1093,105 @@ fn isolated_exec(
                 child_die(123, b"toolcage: no_new_privs failed; refusing to run");
             }
             // 3. Private mount tree: nothing propagates to the host.
-            unsafe {
+            if unsafe {
                 libc::mount(
                     std::ptr::null(),
                     CStr::from_bytes_with_nul(b"/\0").unwrap().as_ptr(),
                     std::ptr::null(),
                     libc::MS_PRIVATE | libc::MS_REC,
                     std::ptr::null(),
-                );
+                )
+            } != 0
+            {
+                child_die(126, b"toolcage: mount MS_PRIVATE failed");
             }
 
             // Read-only system dirs (guest may read/execute, never write).
-            // CStr literals on purpose: these pointers go to mount(2) as C
-            // strings, and a `&str` would rely on rustc's unspecified trailing
+            // Preserve locked mount flags from statvfs so unprivileged remount
+            // succeeds on mounts carrying MS_NOSUID/MS_NODEV/MS_NOEXEC/atime.
             for sysdir in &[
                 CStr::from_bytes_with_nul(b"/usr\0").unwrap(),
                 CStr::from_bytes_with_nul(b"/bin\0").unwrap(),
                 CStr::from_bytes_with_nul(b"/lib\0").unwrap(),
                 CStr::from_bytes_with_nul(b"/lib64\0").unwrap(),
             ] {
-                if unsafe { libc::access(sysdir.as_ptr() as *const libc::c_char, libc::F_OK) } == 0
-                {
+                if unsafe { libc::access(sysdir.as_ptr(), libc::F_OK) } == 0 {
                     let _ = unsafe {
                         libc::mount(
-                            sysdir.as_ptr() as *const libc::c_char,
-                            sysdir.as_ptr() as *const libc::c_char,
+                            sysdir.as_ptr(),
+                            sysdir.as_ptr(),
                             CStr::from_bytes_with_nul(b"\0").unwrap().as_ptr(),
                             libc::MS_BIND | libc::MS_REC,
                             std::ptr::null(),
                         )
                     };
+                    let mut remount_flags = libc::MS_RDONLY | libc::MS_BIND | libc::MS_REMOUNT;
+                    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::statvfs(sysdir.as_ptr(), &mut vfs) } == 0 {
+                        if vfs.f_flag & libc::ST_NOSUID != 0 {
+                            remount_flags |= libc::MS_NOSUID;
+                        }
+                        if vfs.f_flag & libc::ST_NODEV != 0 {
+                            remount_flags |= libc::MS_NODEV;
+                        }
+                        if vfs.f_flag & libc::ST_NOEXEC != 0 {
+                            remount_flags |= libc::MS_NOEXEC;
+                        }
+                        if vfs.f_flag & libc::ST_NOATIME != 0 {
+                            remount_flags |= libc::MS_NOATIME;
+                        }
+                        if vfs.f_flag & libc::ST_NODIRATIME != 0 {
+                            remount_flags |= libc::MS_NODIRATIME;
+                        }
+                        if vfs.f_flag & libc::ST_RELATIME != 0 {
+                            remount_flags |= libc::MS_RELATIME;
+                        }
+                    }
                     let _ = unsafe {
                         libc::mount(
                             std::ptr::null(),
-                            sysdir.as_ptr() as *const libc::c_char,
+                            sysdir.as_ptr(),
                             CStr::from_bytes_with_nul(b"\0").unwrap().as_ptr(),
-                            libc::MS_RDONLY | libc::MS_BIND | libc::MS_REMOUNT,
+                            remount_flags,
                             std::ptr::null(),
                         )
                     };
                 }
             }
-            // chdir into the workspace.
-            if unsafe { libc::chdir(workspace_cstr.as_ptr()) } != 0 {
+
+            // Best-effort fresh procfs for our new PID namespace.
+            let _ = unsafe {
+                libc::mount(
+                    CStr::from_bytes_with_nul(b"proc\0").unwrap().as_ptr(),
+                    CStr::from_bytes_with_nul(b"/proc\0").unwrap().as_ptr(),
+                    CStr::from_bytes_with_nul(b"proc\0").unwrap().as_ptr(),
+                    libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
+                    std::ptr::null(),
+                )
+            };
+
+            // Open workspace ONCE with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            // fchdir into it, and pass the pinned fd directly to Landlock
+            // (eliminates relative-path breakage and symlink TOCTOU).
+            let ws_fd = unsafe {
+                libc::open(
+                    workspace_cstr.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if ws_fd < 0 || unsafe { libc::fchdir(ws_fd) } != 0 {
+                if ws_fd >= 0 {
+                    unsafe { libc::close(ws_fd) };
+                }
                 child_die(125, b"toolcage: chdir workspace failed");
             }
-            // 4. Landlock filesystem rules (best-effort).
-            apply_landlock(&spec.workspace);
+            // 4. Landlock filesystem rules (fail-closed).
+            apply_landlock(ws_fd);
+            unsafe { libc::close(ws_fd) };
             // 5. seccomp-BPF: block sockets, namespace/mount/ptrace/module ops.
             apply_seccomp(&seccomp_insns);
+            // 6. Drop all capabilities (best-effort, zero-alloc) before execve.
+            drop_all_caps();
             // env_clear: zero every inherited environ entry (no secrets leak).
             // Raw pointer manipulation — no allocation.
             unsafe {
@@ -1006,23 +1200,8 @@ fn isolated_exec(
                 }
                 scrub_environ(environ);
             }
-            // stdin -> /dev/null: never inherit the caller's stdin. In the MCP
-            // deployment fd 0 is the guest-controlled JSON-RPC stream, so a
-            // workload like `bash` (which reads commands from stdin) could be
-            // fed commands by the guest. (`devnull` was opened above, before
-            // Landlock — /dev/null is not reachable under the fs ruleset.)
-            if devnull >= 0 {
-                let _ = unsafe { libc::dup2(devnull, STDIN_FILENO) };
-            }
-            // Duplicate output pipes onto stdout/stderr.
-            let _ = unsafe { libc::dup2(out_w.as_raw_fd(), STDOUT_FILENO) };
-            let _ = unsafe { libc::dup2(err_w.as_raw_fd(), STDERR_FILENO) };
-            close(out_w).ok();
-            close(err_w).ok();
-            close(ready_w).ok();
-            close(go_r).ok();
-            // Close anything else the caller had open (the devnull handle and
-            // any non-CLOEXEC fd), so the workload can't read/write host fds.
+            // Close anything else the caller had open (any non-CLOEXEC fd),
+            // so the workload can't read/write host fds.
             close_all_except_stdio();
 
             // execve with resolved path and minimal environment.
@@ -1042,6 +1221,92 @@ fn isolated_exec(
             unsafe { libc::_exit(127) };
         }
     }
+}
+
+/// Read a single handshake byte, retrying on EINTR. Zero-alloc (child-safe).
+fn read_one_retry(fd: c_int) -> isize {
+    let mut b = [0u8; 1];
+    loop {
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut c_void, 1) };
+        if n < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
+            continue;
+        }
+        return n;
+    }
+}
+
+/// Write a single handshake byte, retrying on EINTR. Zero-alloc (child-safe).
+fn write_one_retry(fd: c_int) -> isize {
+    let b = [1u8; 1];
+    loop {
+        let n = unsafe { libc::write(fd, b.as_ptr() as *const c_void, 1) };
+        if n < 0 && unsafe { *libc::__errno_location() } == libc::EINTR {
+            continue;
+        }
+        return n;
+    }
+}
+
+/// Relocate any raw fd < 3 to an fd >= 3 (with CLOEXEC) so subsequent dup2
+/// calls onto STDIN/STDOUT/STDERR cannot clobber a peer fd. Zero-alloc.
+fn relocate_above_stdio(fd: c_int) -> c_int {
+    if fd >= 3 {
+        return fd;
+    }
+    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if new_fd < 0 {
+        child_die(126, b"toolcage: fcntl F_DUPFD_CLOEXEC failed");
+    }
+    unsafe { libc::close(fd) };
+    new_fd
+}
+
+/// Duplicate `src` onto stdio `target` (0, 1, or 2), ensuring FD_CLOEXEC is
+/// cleared on `target` even when `src == target`. Closes `src` when relocated.
+/// Zero-alloc; fails closed on error.
+fn dup2_stdio(src: c_int, target: c_int) {
+    if src == target {
+        if unsafe { libc::fcntl(target, libc::F_SETFD, 0) } != 0 {
+            child_die(126, b"toolcage: fcntl F_SETFD failed");
+        }
+    } else {
+        if unsafe { libc::dup2(src, target) } < 0 {
+            child_die(126, b"toolcage: dup2 stdio failed");
+        }
+        unsafe { libc::close(src) };
+    }
+}
+
+/// Drop all effective, permitted, and inheritable capabilities in the child
+/// before execve (best-effort, zero heap allocation). Paired with
+/// PR_SET_NO_NEW_PRIVS, this ensures the exec'd workload runs with an empty
+/// capability set even as uid 0 inside the user namespace.
+fn drop_all_caps() {
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let hdr = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    let _ = unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, data.as_ptr()) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,10 +1692,10 @@ fn apply_seccomp(insns: &[sock_filter]) {
 /// decision): Landlock is part of the advertised Tier 0 cage, so any failure
 /// terminates the forked child (child_die, exit 124) instead of letting the
 /// workload run namespaces-only. No allocation — runs between fork and execve.
-fn apply_landlock(workspace: &str) {
+fn apply_landlock(ws_fd: c_int) {
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = workspace;
+        let _ = ws_fd;
         // Not ported here, so the fs boundary cannot be established — refuse
         // to run rather than silently weaken Tier0 (see module header).
         child_die(
@@ -1471,11 +1736,12 @@ fn apply_landlock(workspace: &str) {
             & handled;
         let sys_rights =
             (LANDLOCK_FS_READ_FILE | LANDLOCK_FS_READ_DIR | LANDLOCK_FS_EXECUTE) & handled;
-        let all_rights = ws_rights | sys_rights;
 
-        // Create the ruleset with the rights this ABI handles.
+        // Create the ruleset handling EVERY right this ABI supports so rights
+        // not granted above (MAKE_SOCK, MAKE_CHAR, MAKE_BLOCK, IOCTL_DEV) are
+        // denied everywhere.
         let attr = LandlockRulesetAttr {
-            handled_access_fs: all_rights,
+            handled_access_fs: handled,
             handled_access_net: 0,
             scoped: 0,
         };
@@ -1493,42 +1759,47 @@ fn apply_landlock(workspace: &str) {
                 b"toolcage: landlock create_ruleset unavailable; refusing to run without the fs boundary",
             );
         }
-        let add_rule = |fd: c_long, path: &str, rights: u64| -> bool {
-            let dir = match open(
-                Path::new(path),
-                OFlag::O_PATH | OFlag::O_DIRECTORY,
-                Mode::empty(),
-            ) {
-                Ok(d) => d,
-                Err(_) => return false,
-            };
+        let add_fd_rule = |ruleset_fd: c_long, parent_fd: c_int, rights: u64| -> bool {
             let rule = LandlockPathBeneath {
                 allowed_access: rights,
-                parent_fd: dir.as_raw_fd(),
+                parent_fd,
             };
             let ok = unsafe {
                 syscall(
                     SYS_LANDLOCK_ADD_RULE,
-                    fd,
+                    ruleset_fd,
                     LANDLOCK_RULE_PATH_BENEATH as c_long,
                     &rule as *const LandlockPathBeneath as *const _,
                     0,
                 )
             };
-            let _ = close(dir);
             ok >= 0
         };
-        let ok = add_rule(ruleset, workspace, ws_rights)
-            && ["/usr", "/bin", "/lib"]
-                .iter()
-                .all(|p| add_rule(ruleset, p, sys_rights))
-            && (unsafe {
-                libc::access(
-                    CStr::from_bytes_with_nul(b"/lib64\0").unwrap().as_ptr(),
-                    libc::F_OK,
+        let add_path_rule = |ruleset_fd: c_long, path: &CStr, rights: u64| -> bool {
+            let dir_fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
                 )
-            } != 0
-                || add_rule(ruleset, "/lib64", sys_rights));
+            };
+            if dir_fd < 0 {
+                return false;
+            }
+            let ok = add_fd_rule(ruleset_fd, dir_fd, rights);
+            unsafe { libc::close(dir_fd) };
+            ok
+        };
+        let lib64 = CStr::from_bytes_with_nul(b"/lib64\0").unwrap();
+        let ok = add_fd_rule(ruleset, ws_fd, ws_rights)
+            && [
+                CStr::from_bytes_with_nul(b"/usr\0").unwrap(),
+                CStr::from_bytes_with_nul(b"/bin\0").unwrap(),
+                CStr::from_bytes_with_nul(b"/lib\0").unwrap(),
+            ]
+            .iter()
+            .all(|&p| add_path_rule(ruleset, p, sys_rights))
+            && (unsafe { libc::access(lib64.as_ptr(), libc::F_OK) } != 0
+                || add_path_rule(ruleset, lib64, sys_rights));
         if ok {
             let rc = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0) };
             if rc < 0 {
@@ -1560,7 +1831,7 @@ mod tests {
         // Tier0 refuses to run without Landlock (fail-closed, enforced in
         // create()), so live tests need both userns and Landlock.
         let p = NsBackend::probe();
-        p.namespaces && p.landlock_abi >= 0
+        p.namespaces && p.landlock_abi >= 1
     }
 
     #[test]
@@ -1877,6 +2148,7 @@ mod tests {
             (libc::SYS_fork as c_int, 57, "fork"),
             (libc::SYS_vfork as c_int, 58, "vfork"),
             (libc::SYS_ptrace as c_int, 101, "ptrace"),
+            (libc::SYS_mknod as c_int, 133, "mknod"),
             (libc::SYS_pivot_root as c_int, 155, "pivot_root"),
             (libc::SYS_chroot as c_int, 161, "chroot"),
             (libc::SYS__sysctl as c_int, 156, "_sysctl"),
@@ -1888,7 +2160,12 @@ mod tests {
             (libc::SYS_iopl as c_int, 172, "iopl"),
             (libc::SYS_ioperm as c_int, 173, "ioperm"),
             (libc::SYS_init_module as c_int, 175, "init_module"),
+            (libc::SYS_delete_module as c_int, 176, "delete_module"),
             (libc::SYS_kexec_load as c_int, 246, "kexec_load"),
+            (libc::SYS_add_key as c_int, 248, "add_key"),
+            (libc::SYS_request_key as c_int, 249, "request_key"),
+            (libc::SYS_keyctl as c_int, 250, "keyctl"),
+            (libc::SYS_mknodat as c_int, 259, "mknodat"),
             (libc::SYS_unshare as c_int, 272, "unshare"),
             (libc::SYS_accept4 as c_int, 288, "accept4"),
             (libc::SYS_epoll_create1 as c_int, 291, "epoll_create1"),
@@ -1907,6 +2184,7 @@ mod tests {
             (libc::SYS_fsmount as c_int, 432, "fsmount"),
             (libc::SYS_fspick as c_int, 433, "fspick"),
             (libc::SYS_mount_setattr as c_int, 442, "mount_setattr"),
+            (libc::SYS_process_vm_readv as c_int, 310, "process_vm_readv"),
             (
                 libc::SYS_process_vm_writev as c_int,
                 311,
@@ -1917,6 +2195,12 @@ mod tests {
             (libc::SYS_bpf as c_int, 321, "bpf"),
             (libc::SYS_userfaultfd as c_int, 323, "userfaultfd"),
             (libc::SYS_io_uring_setup as c_int, 425, "io_uring_setup"),
+            (libc::SYS_io_uring_enter as c_int, 426, "io_uring_enter"),
+            (
+                libc::SYS_io_uring_register as c_int,
+                427,
+                "io_uring_register",
+            ),
             (libc::SYS_clone3 as c_int, 435, "clone3"),
         ];
         for (constant, nr, name) in table {
@@ -2462,17 +2746,28 @@ mod tests {
         // run on any host older than the build machine's headers.
         let base = handled_fs_rights(1);
         assert_eq!(base & LANDLOCK_FS_REFER, 0, "refer is ABI 2+");
-        assert_eq!(base & LANDLOCK_FS_TRUNCATE, 0, "truncate is ABI 5+");
+        assert_eq!(base & LANDLOCK_FS_TRUNCATE, 0, "truncate is ABI 3+");
+        assert_eq!(base & LANDLOCK_FS_IOCTL_DEV, 0, "ioctl_dev is ABI 5+");
         assert_ne!(base & LANDLOCK_FS_READ_FILE, 0);
         assert_ne!(base & LANDLOCK_FS_WRITE_FILE, 0);
+        assert_ne!(base & LANDLOCK_FS_MAKE_SOCK, 0);
+        assert_ne!(base & LANDLOCK_FS_MAKE_CHAR, 0);
+        assert_ne!(base & LANDLOCK_FS_MAKE_BLOCK, 0);
 
         let abi2 = handled_fs_rights(2);
         assert_ne!(abi2 & LANDLOCK_FS_REFER, 0, "ABI 2 handles refer");
-        assert_eq!(abi2 & LANDLOCK_FS_TRUNCATE, 0, "truncate is still ABI 5+");
+        assert_eq!(abi2 & LANDLOCK_FS_TRUNCATE, 0, "truncate is ABI 3+");
+        assert_eq!(abi2 & LANDLOCK_FS_IOCTL_DEV, 0, "ioctl_dev is ABI 5+");
+
+        let abi3 = handled_fs_rights(3);
+        assert_ne!(abi3 & LANDLOCK_FS_REFER, 0);
+        assert_ne!(abi3 & LANDLOCK_FS_TRUNCATE, 0, "ABI 3 handles truncate");
+        assert_eq!(abi3 & LANDLOCK_FS_IOCTL_DEV, 0, "ioctl_dev is ABI 5+");
 
         let abi5 = handled_fs_rights(5);
         assert_ne!(abi5 & LANDLOCK_FS_REFER, 0);
         assert_ne!(abi5 & LANDLOCK_FS_TRUNCATE, 0, "ABI 5 handles truncate");
+        assert_ne!(abi5 & LANDLOCK_FS_IOCTL_DEV, 0, "ABI 5 handles ioctl_dev");
 
         // Newer ABIs keep every right.
         assert_eq!(handled_fs_rights(10), abi5);
@@ -2482,6 +2777,23 @@ mod tests {
         // create_ruleset would accept as "restrict nothing").
         assert_eq!(handled_fs_rights(0), 0);
         assert_eq!(handled_fs_rights(-1), 0);
+    }
+
+    #[test]
+    fn validate_id_accepts_safe_and_rejects_unsafe() {
+        assert!(validate_id("s1").is_ok());
+        assert!(validate_id("session-123").is_ok());
+        assert!(validate_id("my_session.42").is_ok());
+        assert!(validate_id(&"a".repeat(64)).is_ok());
+
+        assert!(validate_id("").is_err());
+        assert!(validate_id(&"a".repeat(65)).is_err());
+        assert!(validate_id("-leading").is_err());
+        assert!(validate_id(".").is_err());
+        assert!(validate_id("..").is_err());
+        assert!(validate_id("../escape").is_err());
+        assert!(validate_id("a/b").is_err());
+        assert!(validate_id("has space").is_err());
     }
 
     #[test]
@@ -3278,7 +3590,7 @@ mod cgroup_tests {
         };
         assert!(dir.exists(), "cgroup dir should exist: {:?}", dir);
         assert!(dir.is_dir(), "cgroup dir should be a directory");
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -3306,7 +3618,7 @@ mod cgroup_tests {
             }
             Err(e) => panic!("unexpected error: {e}"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -3334,7 +3646,7 @@ mod cgroup_tests {
             }
             Err(e) => panic!("unexpected error: {e}"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -3373,7 +3685,7 @@ mod cgroup_tests {
             }
             Err(e) => panic!("unexpected error: {e}"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -3407,7 +3719,7 @@ mod cgroup_tests {
             }
             Err(e) => panic!("unexpected error: {e}"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -3459,20 +3771,30 @@ mod cgroup_tests {
                 Err(e) => panic!("unexpected error writing {file}: {e}"),
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_dir_all(&dir));
     }
 
     #[test]
     fn cgroup_mount_invalid_controller_errors() {
-        // Mounting under an invalid controller path should fail
-        let result = cgroup_mount("../../../etc", "test");
+        // Mounting under an invalid controller or session id path should fail
         assert!(
-            result.is_err(),
-            "cgroup mount with path traversal should fail"
+            cgroup_mount("../../../etc", "test").is_err(),
+            "cgroup mount with controller path traversal should fail"
+        );
+        assert!(
+            cgroup_mount("ns", "../escape").is_err(),
+            "cgroup mount with id path traversal should fail"
+        );
+        assert!(
+            cgroup_mount("ns", "..").is_err(),
+            "cgroup mount with '..' id should fail"
+        );
+        assert!(
+            cgroup_mount("ns", "-flag").is_err(),
+            "cgroup mount with leading hyphen id should fail"
         );
     }
 
-    #[cfg(test)]
     #[cfg(test)]
     mod seccomp_syscall_tests {
         use super::*;
@@ -3742,19 +4064,39 @@ fn cgroup2_works_with_cgroup_mount() {
         }
         Err(e) => panic!("unexpected error: {e}"),
     };
-    // cgroup2 should not have a controller subdirectory
+    // cgroup2 uses the unified /sys/fs/cgroup/toolcage/<id> path (no
+    // controller-named subdirectory in the path or inside the leaf cgroup).
     let children: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .collect();
-    assert!(
-        children.is_empty()
-            || children
+    if cgroup2_available() {
+        assert_eq!(
+            dir,
+            Path::new("/sys/fs/cgroup/toolcage/cgroup2-test"),
+            "cgroup2 should not have controller subdirectory in path"
+        );
+        assert!(
+            dir.join("cgroup.procs").exists(),
+            "cgroup2 leaf directory should expose cgroup.procs"
+        );
+        assert!(
+            children
                 .iter()
-                .all(|e| e.file_name() != "cgroup.controllers"),
-        "cgroup2 should not have controller subdirectory"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+                .all(|e| !e.file_type().map(|t| t.is_dir()).unwrap_or(false)),
+            "cgroup2 leaf directory should not have controller subdirectories"
+        );
+    } else {
+        assert!(
+            children.is_empty()
+                || children
+                    .iter()
+                    .all(|e| e.file_name() != "cgroup.controllers"),
+            "cgroup1 should not expose cgroup2 control files"
+        );
+    }
+    let _ = std::fs::remove_dir(&dir);
+    let _ = std::fs::remove_dir("/sys/fs/cgroup/toolcage");
 }
 
 #[test]
@@ -3772,7 +4114,7 @@ fn cgroup_cleanup_removes_directory() {
         Err(e) => panic!("unexpected error: {e}"),
     };
     assert!(dir.exists(), "cgroup dir should exist after creation");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir(&dir).or_else(|_| std::fs::remove_dir_all(&dir));
     assert!(!dir.exists(), "cgroup dir should be removed after cleanup");
 }
 
