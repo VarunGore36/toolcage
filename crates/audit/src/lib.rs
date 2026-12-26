@@ -35,6 +35,7 @@ pub mod merkle;
 pub use merkle::{InclusionProof, MerkleHash, MerkleTree};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Event {
     pub seq: u64,
     pub ts_wall: String,
@@ -139,8 +140,39 @@ fn hash_event(e: &Event) -> String {
     hex_encode(h.finalize())
 }
 
+struct CanonicalJson<'a>(&'a serde_json::Value);
+
+impl serde::Serialize for CanonicalJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            serde_json::Value::Array(arr) => {
+                let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+                for item in arr {
+                    seq.serialize_element(&CanonicalJson(item))?;
+                }
+                seq.end()
+            }
+            serde_json::Value::Object(map) => {
+                // Sort keys deterministically even when `serde_json/preserve_order`
+                // is enabled elsewhere in the Cargo workspace feature graph.
+                let ordered: std::collections::BTreeMap<&str, CanonicalJson<'_>> = map
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), CanonicalJson(v)))
+                    .collect();
+                let mut m = serializer.serialize_map(Some(ordered.len()))?;
+                for (k, v) in ordered {
+                    m.serialize_entry(k, &v)?;
+                }
+                m.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
 fn canonical(v: &serde_json::Value) -> Vec<u8> {
-    serde_json::to_vec(v).unwrap()
+    serde_json::to_vec(&CanonicalJson(v)).unwrap()
 }
 
 pub fn hash_for(prev_hash: &str, body: &serde_json::Value) -> String {
@@ -174,6 +206,9 @@ pub struct Writer {
     /// rewrite the tail to the SAME length (defeating the known_len check);
     /// a changed mtime with an unchanged length forces a full re-verify too.
     known_mtime: Option<std::time::SystemTime>,
+    /// True once a terminal `deny-all` freeze event is observed or written on
+    /// this log, blocking any subsequent append even on the same Writer.
+    frozen: bool,
 }
 
 /// Exclusive advisory lock on the audit file, released on drop. Held only for
@@ -212,14 +247,24 @@ impl Writer {
         // refusing here stops every execution path fail-closed.
         ensure_not_tainted(path)?;
         let existed = path.exists();
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
         if !existed {
             // Deterministic and secure: the creation mode is umask-masked
-            // (0666 & !umask), so a hardened umask left the log 0000 and the
-            // later verify/checkpoint steps could not read it. An audit log
-            // holds session/action metadata — 0600, like the key material.
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            // (0600 & !umask), so a hardened umask can leave the log unreadable
+            // for later verify/checkpoint steps. An audit log holds
+            // session/action metadata — enforce 0600, like the key material.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
         }
         let mut w = Self {
             file,
@@ -228,22 +273,28 @@ impl Writer {
             head: "GENESIS".to_string(),
             known_len: 0,
             known_mtime: None,
+            frozen: false,
         };
         // Verify existing chain (under the lock) before appending: never
         // extend a corrupt log, and never extend one frozen by `panic`.
         let _g = FlockGuard::lock(&w.file, path)?;
+        ensure_not_tainted(path)?;
         w.resync()?;
         Ok(w)
     }
 
-    /// Re-read the chain tail (caller holds the lock). Fails on a corrupt or
-    /// panic-frozen log.
+    /// Re-read the chain tail directly from `self.file` (caller holds the lock).
+    /// Fails on a corrupt or panic-frozen log.
     fn resync(&mut self) -> anyhow::Result<()> {
+        use std::io::{Seek, SeekFrom};
         let len = self.file.metadata()?.len();
         if len > 0 {
-            let (n, h, frozen) = verify_chain(&self.path)?;
+            self.file.seek(SeekFrom::Start(0))?;
+            let (n, h, frozen, _heads) = verify_chain_reader(&mut self.file, false)?;
+            self.file.seek(SeekFrom::End(0))?;
+            self.frozen = frozen;
             anyhow::ensure!(
-                !frozen,
+                !self.frozen,
                 "audit log {} is frozen by a deny-all panic event",
                 self.path.display()
             );
@@ -252,6 +303,7 @@ impl Writer {
         } else {
             self.next_seq = 0;
             self.head = "GENESIS".to_string();
+            self.frozen = false;
         }
         self.known_len = len;
         self.known_mtime = self.file.metadata().ok().and_then(|m| m.modified().ok());
@@ -283,8 +335,7 @@ impl Writer {
     /// (so concurrent sessions never fork the chain), and a freeze appended in
     /// the meantime by `panic` makes this append fail.
     pub fn append(&mut self, e: Event) -> anyhow::Result<Event> {
-        ensure_not_tainted(&self.path)?;
-        self.append_unchecked(e)
+        self.append_inner(e, true)
     }
 
     /// The operator panic-freeze path: the taint marker is ALREADY on disk
@@ -292,11 +343,19 @@ impl Writer {
     /// and the normal taint check would refuse the very event that freezes
     /// the log. Only the freeze may use this.
     pub fn append_panic_freeze(&mut self, e: Event) -> anyhow::Result<Event> {
-        self.append_unchecked(e)
+        self.append_inner(e, false)
     }
 
-    fn append_unchecked(&mut self, mut e: Event) -> anyhow::Result<Event> {
+    fn append_inner(&mut self, mut e: Event, check_taint: bool) -> anyhow::Result<Event> {
         let _g = FlockGuard::lock(&self.file, &self.path)?;
+        if check_taint {
+            ensure_not_tainted(&self.path)?;
+        }
+        anyhow::ensure!(
+            !self.frozen,
+            "audit log {} is frozen by a deny-all panic event",
+            self.path.display()
+        );
         if self.modified_since_known() {
             self.resync()?;
         }
@@ -306,12 +365,23 @@ impl Writer {
         let mut line = Vec::with_capacity(256);
         serde_json::to_writer(&mut line, &e)?;
         line.push(b'\n');
-        self.file.write_all(&line)?;
-        self.file.sync_data()?;
-        self.known_len += line.len() as u64;
+        let prev_len = self.file.metadata()?.len();
+        if let Err(err) = self
+            .file
+            .write_all(&line)
+            .and_then(|()| self.file.sync_data())
+        {
+            let _ = self.file.set_len(prev_len);
+            let _ = self.file.sync_data();
+            return Err(err.into());
+        }
+        self.known_len = prev_len + line.len() as u64;
         self.known_mtime = self.file.metadata().ok().and_then(|m| m.modified().ok());
         self.next_seq += 1;
         self.head = e.hash.clone();
+        if e.decision == FREEZE_DECISION {
+            self.frozen = true;
+        }
         Ok(e)
     }
 
@@ -321,8 +391,13 @@ impl Writer {
         if events.is_empty() {
             return Ok(events);
         }
-        ensure_not_tainted(&self.path)?;
         let _g = FlockGuard::lock(&self.file, &self.path)?;
+        ensure_not_tainted(&self.path)?;
+        anyhow::ensure!(
+            !self.frozen,
+            "audit log {} is frozen by a deny-all panic event",
+            self.path.display()
+        );
         if self.modified_since_known() {
             self.resync()?;
         }
@@ -346,12 +421,23 @@ impl Writer {
             seq += 1;
             head = e.hash.clone();
         }
-        self.file.write_all(&buf)?;
-        self.file.sync_data()?;
-        self.known_len += buf.len() as u64;
+        let prev_len = self.file.metadata()?.len();
+        if let Err(err) = self
+            .file
+            .write_all(&buf)
+            .and_then(|()| self.file.sync_data())
+        {
+            let _ = self.file.set_len(prev_len);
+            let _ = self.file.sync_data();
+            return Err(err.into());
+        }
+        self.known_len = prev_len + buf.len() as u64;
         self.known_mtime = self.file.metadata().ok().and_then(|m| m.modified().ok());
         self.next_seq = seq;
         self.head = head;
+        if saw_freeze {
+            self.frozen = true;
+        }
         Ok(events)
     }
 }
@@ -383,28 +469,36 @@ fn ensure_not_tainted(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verify the chain; also report whether it ends in a panic freeze.
-fn verify_chain(path: &Path) -> anyhow::Result<(u64, String, bool)> {
-    let f = File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, f);
+/// Verify the chain from an already-open reader; optionally collect every
+/// event hash in order. Rejects blank lines and lines missing a trailing `\n`.
+fn verify_chain_reader<R: std::io::Read>(
+    reader: R,
+    collect_heads: bool,
+) -> anyhow::Result<(u64, String, bool, Vec<String>)> {
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut line = String::with_capacity(512);
     let mut expect_prev = "GENESIS".to_string();
     let mut expect_seq = 0u64;
     let mut count = 0u64;
     let mut frozen_at: Option<u64> = None;
+    let mut heads = Vec::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+        let Some(content) = line.strip_suffix('\n') else {
+            anyhow::bail!("truncated audit line at seq {expect_seq}: missing trailing newline");
+        };
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        anyhow::ensure!(
+            !content.trim().is_empty(),
+            "blank line in audit log at seq {expect_seq}"
+        );
         if let Some(pseq) = frozen_at {
             anyhow::bail!("log extended after panic freeze at seq {pseq}");
         }
-        let e: Event = serde_json::from_str(trimmed)?;
+        let e: Event = serde_json::from_str(content)?;
         anyhow::ensure!(
             e.seq == expect_seq,
             "seq gap: got {} want {}",
@@ -417,11 +511,27 @@ fn verify_chain(path: &Path) -> anyhow::Result<(u64, String, bool)> {
         if e.decision == FREEZE_DECISION {
             frozen_at = Some(e.seq);
         }
+        if collect_heads {
+            heads.push(e.hash.clone());
+        }
         expect_prev = e.hash;
         expect_seq += 1;
         count += 1;
     }
-    Ok((count, expect_prev, frozen_at.is_some()))
+    Ok((count, expect_prev, frozen_at.is_some(), heads))
+}
+
+/// Verify the chain; also report whether it ends in a panic freeze.
+fn verify_chain(path: &Path) -> anyhow::Result<(u64, String, bool)> {
+    let f = File::open(path)?;
+    let (count, head, frozen, _heads) = verify_chain_reader(f, false)?;
+    Ok((count, head, frozen))
+}
+
+/// Single-pass chain verification returning all event hashes in sequence order.
+fn verify_chain_with_heads(path: &Path) -> anyhow::Result<(u64, String, bool, Vec<String>)> {
+    let f = File::open(path)?;
+    verify_chain_reader(f, true)
 }
 
 // REVIEW: checkpoints bind (seq, head, time) with Ed25519. Key lives outside
@@ -521,39 +631,36 @@ pub fn verify_bytes(sig: &[u8], msg: &[u8], pubkey: &[u8]) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Get the Merkle inclusion proof for a specific event index in the audit log.
+/// Get the Merkle inclusion proof and authenticated root for a specific event
+/// index in the audit log, verifying chain integrity first in O(N) time.
 #[cfg(feature = "merkle")]
-pub fn get_inclusion_proof(path: &Path, index: usize) -> anyhow::Result<merkle::InclusionProof> {
+pub fn get_inclusion_proof_with_root(
+    path: &Path,
+    index: usize,
+) -> anyhow::Result<(merkle::InclusionProof, merkle::MerkleHash)> {
     use crate::merkle::MerkleTree;
 
-    // Build the Merkle tree from the audit log
-    let mut tree = MerkleTree::new();
-    let f = File::open(path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, f);
-    let mut line = String::with_capacity(512);
-    let mut count = 0u64;
-
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let e: Event = serde_json::from_str(trimmed)?;
-        // Use the event's hash as the leaf
-        tree.append(&e.hash);
-        count += 1;
-    }
-
-    if index >= count as usize {
+    let (count, _head, _frozen, heads) = verify_chain_with_heads(path)?;
+    if index >= heads.len() {
         anyhow::bail!("index {} out of bounds (log has {} events)", index, count);
     }
 
-    tree.inclusion_proof(index)
-        .ok_or_else(|| anyhow::anyhow!("failed to generate inclusion proof for index {}", index))
+    let tree = MerkleTree::from_leaves(heads);
+    let root = tree
+        .root()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("merkle tree unexpectedly empty"))?;
+    let proof = tree
+        .inclusion_proof(index)
+        .ok_or_else(|| anyhow::anyhow!("failed to generate inclusion proof for index {}", index))?;
+    Ok((proof, root))
+}
+
+/// Get the Merkle inclusion proof for a specific event index in the audit log.
+#[cfg(feature = "merkle")]
+pub fn get_inclusion_proof(path: &Path, index: usize) -> anyhow::Result<merkle::InclusionProof> {
+    let (proof, _root) = get_inclusion_proof_with_root(path, index)?;
+    Ok(proof)
 }
 
 /// Verify one checkpoint against a pinned pubkey (32 bytes).
@@ -577,72 +684,76 @@ pub fn verify_checkpoint(cp: &Checkpoint, pubkey: &[u8]) -> anyhow::Result<()> {
 /// prefix at that seq. This binds old checkpoints: truncating the tail after
 /// an old checkpoint fails because head(seq) != recorded head.
 pub fn verify_with_pubkey(path: &Path, pubkey: Option<&[u8]>) -> anyhow::Result<(u64, String)> {
-    let (n, head) = verify(path)?;
-    if let Some(pk) = pubkey {
-        // Replay chain to record head hash at each seq, so checkpoints bind.
-        let mut heads: Vec<String> = Vec::new();
-        {
-            let f = File::open(path)?;
-            let mut expect_prev = "GENESIS".to_string();
-            for line in BufReader::new(f).lines() {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let e: Event = serde_json::from_str(&line)?;
-                // verify() already checked continuity; recompute defensively.
-                anyhow::ensure!(e.prev_hash == expect_prev, "chain break at seq {}", e.seq);
-                expect_prev = e.hash.clone();
-                heads.push(expect_prev.clone());
+    let Some(pk) = pubkey else {
+        return verify(path);
+    };
+    let (n, head, _frozen, heads) = verify_chain_with_heads(path)?;
+    let dir = match path.parent() {
+        // parent() of a bare file name is Some(""), not None — that empty
+        // component must be treated as the current directory, or
+        // read_dir("") fails and every relative log path reports an error.
+        Some(p) if p.as_os_str().is_empty() => Path::new("."),
+        Some(p) => p,
+        None => Path::new("."),
+    };
+    // file_name() is None for "/", ".", and ".." — operator-supplied
+    // paths, so a panic here is a verifier DoS. Fall back to the whole
+    // path string: checkpoint lookups then simply find nothing, which
+    // fails closed (missing checkpoints are rejected when a pubkey is
+    // pinned).
+    let stem = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let prefix = format!("{stem}.checkpoint.");
+    let mut found = 0usize;
+    let mut max_cp_seq: Option<u64> = None;
+    for entry in std::fs::read_dir(dir)? {
+        let e = entry?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(suffix) = name.strip_prefix(&prefix) {
+            anyhow::ensure!(
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
+                "invalid checkpoint filename suffix in {name}: expected numeric seq"
+            );
+            let file_seq: u64 = suffix.parse()?;
+            anyhow::ensure!(
+                file_seq.to_string() == suffix,
+                "non-canonical checkpoint filename suffix in {name}"
+            );
+            let cp: Checkpoint = serde_json::from_str(&std::fs::read_to_string(e.path())?)?;
+            verify_checkpoint(&cp, pk)?;
+            anyhow::ensure!(
+                file_seq == cp.seq,
+                "checkpoint filename seq {} does not match payload seq {}",
+                file_seq,
+                cp.seq
+            );
+            anyhow::ensure!(cp.seq <= n, "checkpoint seq beyond log");
+            // Bind (seq, head) to the actual chain prefix.
+            if cp.seq == 0 {
+                anyhow::ensure!(
+                    cp.head_hash == "GENESIS",
+                    "checkpoint head mismatch at seq 0"
+                );
+            } else {
+                let idx = (cp.seq - 1) as usize;
+                anyhow::ensure!(idx < heads.len(), "checkpoint seq beyond log");
+                anyhow::ensure!(
+                    heads[idx] == cp.head_hash,
+                    "checkpoint head mismatch at seq {}",
+                    cp.seq
+                );
             }
+            max_cp_seq = Some(max_cp_seq.map_or(cp.seq, |m| m.max(cp.seq)));
+            found += 1;
         }
-        let dir = match path.parent() {
-            // parent() of a bare file name is Some(""), not None — that empty
-            // component must be treated as the current directory, or
-            // read_dir("") silently fails and every relative log path reports
-            // "no checkpoint files found".
-            Some(p) if p.as_os_str().is_empty() => Path::new("."),
-            Some(p) => p,
-            None => Path::new("."),
-        };
-        // file_name() is None for "/", ".", and ".." — operator-supplied
-        // paths, so a panic here is a verifier DoS. Fall back to the whole
-        // path string: checkpoint lookups then simply find nothing, which
-        // fails closed (missing checkpoints are rejected when a pubkey is
-        // pinned).
-        let stem = path
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
-        let mut found = 0;
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with(&format!("{stem}.checkpoint.")) {
-                    let cp: Checkpoint = serde_json::from_str(&std::fs::read_to_string(e.path())?)?;
-                    verify_checkpoint(&cp, pk)?;
-                    anyhow::ensure!(cp.seq <= n, "checkpoint seq beyond log");
-                    // Bind (seq, head) to the actual chain prefix.
-                    if cp.seq == 0 {
-                        anyhow::ensure!(
-                            cp.head_hash == "GENESIS",
-                            "checkpoint head mismatch at seq 0"
-                        );
-                    } else {
-                        let idx = (cp.seq - 1) as usize;
-                        anyhow::ensure!(idx < heads.len(), "checkpoint seq beyond log");
-                        anyhow::ensure!(
-                            heads[idx] == cp.head_hash,
-                            "checkpoint head mismatch at seq {}",
-                            cp.seq
-                        );
-                    }
-                    found += 1;
-                }
-            }
-        }
-        anyhow::ensure!(found > 0, "no checkpoint files found");
     }
+    let max_seq = max_cp_seq.ok_or_else(|| anyhow::anyhow!("no checkpoint files found"))?;
+    anyhow::ensure!(
+        found > 0 && max_seq <= n,
+        "checkpoint seq {max_seq} beyond log ({n})"
+    );
     Ok((n, head))
 }
 
@@ -1079,6 +1190,155 @@ mod tests {
         let h3 = hash_for("different", &body1);
         assert_ne!(h1, h3, "different prev_hash must produce different hash");
         assert!(!h1.is_empty(), "hash must not be empty");
+    }
+
+    #[test]
+    fn same_writer_cannot_append_after_freeze() {
+        let dir = std::env::temp_dir().join(format!(
+            "toolcage-audit-same-writer-frz-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.jsonl");
+        let mut w = Writer::open(&p).unwrap();
+        w.append(ev("act0", "allow")).unwrap();
+        w.append(ev("panic", FREEZE_DECISION)).unwrap();
+        assert!(
+            w.append(ev("act1", "allow")).is_err(),
+            "same Writer must refuse single append after writing deny-all"
+        );
+        assert!(
+            w.append_batch(vec![ev("act1", "allow")]).is_err(),
+            "same Writer must refuse batch append after writing deny-all"
+        );
+        assert!(
+            w.append_panic_freeze(ev("panic2", FREEZE_DECISION))
+                .is_err(),
+            "same Writer must refuse a second freeze event"
+        );
+        let (n, _) = verify(&p).unwrap();
+        assert_eq!(n, 2);
+
+        // Also test freezing via append_batch on a fresh log.
+        let p2 = dir.join("b.jsonl");
+        let mut w2 = Writer::open(&p2).unwrap();
+        w2.append_batch(vec![ev("act0", "allow"), ev("panic", FREEZE_DECISION)])
+            .unwrap();
+        assert!(
+            w2.append(ev("act1", "allow")).is_err(),
+            "same Writer must refuse append after batch freeze"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_json_field_blank_and_truncated_lines_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "toolcage-audit-strict-jsonl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.jsonl");
+        let mut w = Writer::open(&p).unwrap();
+        w.append(ev("act0", "allow")).unwrap();
+        drop(w);
+        assert!(verify(&p).is_ok());
+
+        let orig = std::fs::read_to_string(&p).unwrap();
+
+        // Unknown JSON field must fail deserialization (AUD-04).
+        let with_extra = orig.replacen("}", ",\"smuggled\":true}", 1);
+        std::fs::write(&p, &with_extra).unwrap();
+        assert!(
+            verify(&p).is_err(),
+            "unknown JSON field in audit event must be rejected"
+        );
+
+        // Blank line must be rejected (AUD-03).
+        std::fs::write(&p, format!("{orig}\n")).unwrap();
+        assert!(verify(&p).is_err(), "blank line in log must be rejected");
+
+        // Line missing trailing newline must be rejected (AUD-03).
+        std::fs::write(&p, orig.trim_end_matches('\n')).unwrap();
+        assert!(
+            verify(&p).is_err(),
+            "truncated line without trailing newline must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_filename_seq_mismatch_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "toolcage-audit-cp-seq-mismatch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("audit.jsonl");
+        let sk = [13u8; 32];
+        let mut w = Writer::open(&p).unwrap();
+        let _e0 = w.append(ev("act0", "allow")).unwrap();
+        let e1 = w.append(ev("act1", "allow")).unwrap();
+        let _e2 = w.append(ev("act2", "allow")).unwrap();
+        drop(w);
+
+        // Sign a valid checkpoint for seq=2 (matching e1.hash), but name it .checkpoint.3.
+        let cp = sign_checkpoint(2, &e1.hash, "99", &sk).unwrap();
+        let pk = hex_decode(&cp.pubkey_hex).unwrap();
+        let wrong_name = dir.join("audit.jsonl.checkpoint.3");
+        std::fs::write(&wrong_name, serde_json::to_string(&cp).unwrap()).unwrap();
+        let err = verify_with_pubkey(&p, Some(&pk)).unwrap_err().to_string();
+        assert!(
+            err.contains("does not match"),
+            "filename/payload seq mismatch must fail: {err}"
+        );
+
+        // Non-numeric suffix must fail too.
+        let _ = std::fs::remove_file(&wrong_name);
+        let bad_suffix = dir.join("audit.jsonl.checkpoint.bak");
+        std::fs::write(&bad_suffix, serde_json::to_string(&cp).unwrap()).unwrap();
+        assert!(
+            verify_with_pubkey(&p, Some(&pk)).is_err(),
+            "non-numeric checkpoint suffix must fail"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "merkle")]
+    #[test]
+    fn inclusion_proof_with_root_verifies_chain_integrity() {
+        let dir = std::env::temp_dir().join(format!(
+            "toolcage-audit-merkle-proof-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("audit.jsonl");
+        let mut w = Writer::open(&p).unwrap();
+        for i in 0..4 {
+            w.append(ev(&format!("act{i}"), "allow")).unwrap();
+        }
+        drop(w);
+
+        let (proof, root) = get_inclusion_proof_with_root(&p, 2).unwrap();
+        assert_eq!(proof.tree_size, 4);
+        assert!(proof.verify(&root));
+        assert!(proof.verify_for_size(&root, 4));
+        assert!(!proof.verify_for_size(&root, 3));
+
+        // Tamper with log: proof generation must fail closed.
+        let mut text = std::fs::read_to_string(&p).unwrap();
+        text = text.replacen("\"allow\"", "\"deny\"", 1);
+        std::fs::write(&p, text).unwrap();
+        assert!(get_inclusion_proof_with_root(&p, 2).is_err());
+        assert!(get_inclusion_proof(&p, 2).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
