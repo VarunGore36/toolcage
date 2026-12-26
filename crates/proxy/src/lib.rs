@@ -17,12 +17,15 @@ use native_tls::TlsConnector;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use toolcage_policy::{Policy, Request};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // Trait object workaround: Rust doesn't allow Box<dyn Read + Write>
 // (two non-auto traits). Define a single supertrait instead.
@@ -32,16 +35,31 @@ use toolcage_policy::{Policy, Request};
 /// upstream could OOM the supervisor before any budget saw the bytes.
 pub const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Read a response (head + body) until connection close, bounded by `cap`.
+/// Read a response (head + body) until connection close, bounded by `cap` and
+/// an overall wall-clock `deadline`.
 ///
 /// The bound bites DURING the transfer: charging the egress budget after the
 /// fact left an unbounded check-then-act window (the whole response was
 /// buffered before `charge_bytes` could reject it), so `egress_bytes` never
 /// bounded anything. Over the cap is a budget failure — fail closed, nothing
-/// buffered past the bound.
-fn read_capped(stream: &mut dyn IoStream, cap: usize) -> Result<Vec<u8>, ProxyError> {
+/// buffered past the bound. The overall `deadline` also prevents slowloris
+/// upstreams from pinning a supervisor thread indefinitely with trickle bytes.
+fn read_capped(
+    stream: &mut dyn IoStream,
+    cap: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, ProxyError> {
     let mut buf = Vec::new();
     loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(ProxyError::Io("response read deadline exceeded".into()));
+        };
+        if rem.is_zero() {
+            return Err(ProxyError::Io("response read deadline exceeded".into()));
+        }
+        stream
+            .set_remaining_read_timeout(rem)
+            .map_err(|e| ProxyError::Io(e.to_string()))?;
         let mut chunk = [0u8; 4096];
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -53,14 +71,42 @@ fn read_capped(stream: &mut dyn IoStream, cap: usize) -> Result<Vec<u8>, ProxyEr
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) && Instant::now() >= deadline =>
+            {
+                return Err(ProxyError::Io("response read deadline exceeded".into()));
+            }
             Err(e) => return Err(ProxyError::Io(e.to_string())),
         }
     }
     Ok(buf)
 }
 
-trait IoStream: Read + Write + std::fmt::Debug {}
-impl<T: Read + Write + std::fmt::Debug> IoStream for T {}
+trait IoStream: Read + Write + std::fmt::Debug {
+    fn set_remaining_read_timeout(&mut self, _dur: Duration) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl IoStream for TcpStream {
+    fn set_remaining_read_timeout(&mut self, dur: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(dur.max(Duration::from_millis(1))))
+    }
+}
+
+impl IoStream for native_tls::TlsStream<TcpStream> {
+    fn set_remaining_read_timeout(&mut self, dur: Duration) -> std::io::Result<()> {
+        self.get_ref()
+            .set_read_timeout(Some(dur.max(Duration::from_millis(1))))
+    }
+}
+
+#[cfg(test)]
+impl IoStream for std::io::Cursor<Vec<u8>> {}
 
 // Metadata / link-local / loopback ranges that must never be dialed.
 // 169.254.0.0/16 is where cloud metadata lives (AWS/Azure/GCP).
@@ -173,32 +219,38 @@ pub fn policy_host(policy: &Policy, alias_or_host: &str) -> String {
 /// canonical policy host, the upstream the proxy dials, and every alias of
 /// that upstream. Callers that enforce a *destination* property (credential
 /// binding, approval gates) must compare against these, not against the raw
-/// guest string — otherwise an alias spelling of a gated host slips past the
-/// check that policy already resolved.
+/// guest string — otherwise an alias spelling or scheme/port variant of a gated
+/// host slips past the check that policy already resolved.
 pub fn destination_names(policy: &Policy, alias_or_host: &str) -> Vec<String> {
     let aliases = alias_map();
     let mut out: Vec<String> = Vec::new();
     let mut push = |s: &str| {
         let l = s.to_ascii_lowercase();
-        if !out.contains(&l) {
+        if !l.is_empty() && !out.contains(&l) {
             out.push(l);
         }
     };
     let key = alias_or_host.to_ascii_lowercase();
-    // Resolve the guest's spelling to the upstream it dials: an alias maps to
-    // its upstream (`github` -> `api.github.com`), and an upstream maps to
-    // itself (`registry.npmjs.org`, which policy allows via a `host:` rule).
-    // Then every alias of that upstream — plus the upstream, the canonical
-    // policy host, and the raw spelling — names the same destination. Without
-    // the upstream round-trip, a request written with the upstream name (the
-    // spelling policy allows) would not expand to the alias, dodging a gate or
-    // credential binding written with the alias.
-    let upstream = match aliases.get(&key) {
-        Some(up) => up.clone(),
-        None => key.clone(),
-    };
+    let bare = parse_upstream(&key)
+        .map(|(_, h, _)| h.to_string())
+        .unwrap_or_else(|_| key.clone());
+    // Resolve the guest's spelling (and scheme/port-stripped host) to the
+    // upstream it dials: an alias maps to its upstream (`github` ->
+    // `api.github.com`), and an upstream maps to itself (`registry.npmjs.org`,
+    // which policy allows via a `host:` rule). Then every alias of that
+    // upstream — plus the upstream, bare host, canonical policy host, and raw
+    // spelling — names the same destination.
+    let upstream = aliases
+        .get(&key)
+        .or_else(|| aliases.get(&bare))
+        .cloned()
+        .unwrap_or_else(|| bare.clone());
     push(&key);
+    push(&bare);
     push(&policy_host(policy, alias_or_host));
+    if bare != key {
+        push(&policy_host(policy, &bare));
+    }
     push(&upstream);
     for (alias, up) in &aliases {
         if up.as_str() == upstream.as_str() {
@@ -206,6 +258,21 @@ pub fn destination_names(policy: &Policy, alias_or_host: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Canonical budget bucket key for a destination: resolves aliases to their
+/// upstream, strips scheme/port via `parse_upstream`, and returns the
+/// lowercased canonical hostname so every spelling of one destination draws
+/// from a single budget bucket.
+pub fn budget_key(alias_or_host: &str) -> String {
+    let resolved = upstream_host(alias_or_host);
+    let bare = parse_upstream(&resolved)
+        .map(|(_, h, _)| h.to_ascii_lowercase())
+        .unwrap_or(resolved);
+    let canonical = upstream_host(&bare);
+    parse_upstream(&canonical)
+        .map(|(_, h, _)| h.to_ascii_lowercase())
+        .unwrap_or(canonical)
 }
 
 /// Single choke point for all guest network. Policy + alias + metadata forbid.
@@ -246,6 +313,14 @@ fn resolve_allowed_ip(host: &str) -> Result<IpAddr, ProxyError> {
         .map_err(|e| ProxyError::Dns(format!("{host}: {e}")))?
         .map(|a| a.ip())
         .collect();
+    select_allowed_ip(host, &addrs)
+}
+
+/// Validate every resolved address fail-closed (checking IPv4 via
+/// `is_blocked_ip` and IPv6 via `is_blocked_v6`) and return the first allowed
+/// IPv4 address if present (so dual-stack hosts like `registry.npmjs.org`
+/// succeed even without IPv6 routing), or the first allowed IPv6 address.
+fn select_allowed_ip(host: &str, addrs: &[IpAddr]) -> Result<IpAddr, ProxyError> {
     if addrs.is_empty() {
         return Err(ProxyError::Dns(format!("{host}: no addresses")));
     }
@@ -256,20 +331,52 @@ fn resolve_allowed_ip(host: &str) -> Result<IpAddr, ProxyError> {
     // the answer and probe which slot gets dialed. The policy allows the
     // HOSTNAME; an answer that contains a blocked address means the name
     // cannot be trusted to point where the policy intended.
-    for addr in &addrs {
-        if is_blocked_ip(addr) {
+    for addr in addrs {
+        let blocked = match addr {
+            IpAddr::V4(_) => is_blocked_ip(addr),
+            IpAddr::V6(v6) => is_blocked_v6(v6),
+        };
+        if blocked {
             return Err(ProxyError::BlockedIp(format!(
                 "{host}: resolved address {addr} is blocked"
             )));
         }
     }
-    Ok(addrs[0])
+    Ok(addrs
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4())
+        .unwrap_or(addrs[0]))
+}
+
+/// Returns true when an IPv6 address must never be dialed.
+/// Allows ONLY global unicast `2000::/3` (excluding RFC 3849 documentation
+/// `2001:db8::/32`, Teredo `2001::/32`, and 6to4 `2002::/16`), and delegates
+/// IPv4-mapped addresses (`::ffff:a.b.c.d`) to `is_blocked_ip`.
+/// Blocks loopback `::1`, unspecified `::`, ULA `fc00::/7` (including AWS
+/// IMDS `fd00:ec2::254`), link-local `fe80::/10`, multicast `ff00::/8`, and
+/// NAT64 `64:ff9b::/96`.
+fn is_blocked_v6(v6: &Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_blocked_ip(&IpAddr::V4(v4));
+    }
+    let segs = v6.segments();
+    if (segs[0] & 0xe000) != 0x2000 {
+        return true;
+    }
+    if segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000) {
+        return true;
+    }
+    if segs[0] == 0x2002 {
+        return true;
+    }
+    false
 }
 
 fn is_blocked_ip(addr: &IpAddr) -> bool {
     let ip = match addr {
         IpAddr::V4(v4) => v4,
-        IpAddr::V6(_) => return true, // block IPv6 (no IPv6 metadata route by construction)
+        IpAddr::V6(v6) => return is_blocked_v6(v6),
     };
     let octets = ip.octets();
     // 169.254.0.0/16 link-local / cloud metadata
@@ -284,7 +391,7 @@ fn is_blocked_ip(addr: &IpAddr) -> bool {
     if octets[0] == 0 {
         return true;
     }
-    // 224.0.0.0/4 multicast
+    // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved / broadcast
     if octets[0] >= 224 {
         return true;
     }
@@ -301,6 +408,14 @@ fn is_blocked_ip(addr: &IpAddr) -> bool {
     }
     // CGNAT 100.64.0.0/10.
     if octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127 {
+        return true;
+    }
+    // RFC 2544 benchmarking 198.18.0.0/15.
+    if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+        return true;
+    }
+    // RFC 6890 IETF protocol assignments 192.0.0.0/24.
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
         return true;
     }
     false
@@ -407,15 +522,16 @@ impl Proxy {
             .set_write_timeout(Some(self.read_timeout))
             .map_err(|e| ProxyError::Io(e.to_string()))?;
 
-        let mut stream: Box<dyn IoStream> = Box::new(stream);
         let use_tls = scheme == "https";
-        if use_tls {
+        let mut stream: Box<dyn IoStream> = if use_tls {
             let tls_stream = self
                 .tls
                 .connect(host, stream)
                 .map_err(|e| ProxyError::Tls(e.to_string()))?;
-            stream = Box::new(tls_stream);
-        }
+            Box::new(tls_stream)
+        } else {
+            Box::new(stream)
+        };
 
         // Build HTTP request.
         use std::fmt::Write as _;
@@ -436,25 +552,24 @@ impl Proxy {
             .map_err(|e| ProxyError::Io(e.to_string()))?;
         stream.flush().map_err(|e| ProxyError::Io(e.to_string()))?;
 
-        // Read response until connection close — bounded: the caller's
-        // remaining egress budget (so the damage bound bites during the
-        // transfer instead of being charged after it) and MAX_RESPONSE_BYTES
-        // as the supervisor's memory guard.
+        // Read response until connection close — bounded by the caller's
+        // remaining egress budget, MAX_RESPONSE_BYTES, and an overall
+        // wall-clock read deadline (preventing slowloris pinning).
         let cap = max_response.min(MAX_RESPONSE_BYTES) as usize;
-        let buf = read_capped(stream.as_mut(), cap)?;
+        let deadline = Instant::now() + self.read_timeout;
+        let buf = read_capped(stream.as_mut(), cap, deadline)?;
 
-        // Fail closed unless the head parses as HTTP: without a status line
-        // the head structure is untrusted, and a hostile response could hide
-        // Content-Encoding / Transfer-Encoding on the first line, where the
-        // body-sanitization checks below could not see them (a status-less
-        // head used to slip compressed or chunk-split secrets past scrub).
-        // Refuse rather than guess.
-        let status = parse_status(&buf).ok_or_else(|| {
-            ProxyError::Policy("response has no parseable status line; refusing".into())
+        // Require an explicit CRLF header terminator and validate the entire
+        // response head strictly (no bare CR/LF smuggling, no obs-fold, no 1xx
+        // informational framing desync, valid HTTP/1.0 or HTTP/1.1 status line
+        // and valid header field names).
+        let head_end = find_head_end(&buf).ok_or_else(|| {
+            ProxyError::Policy("response missing CRLF header terminator; refusing".into())
         })?;
+        let status = validate_response_head(&buf[..head_end])?;
 
         // Split headers from body.
-        let body_start = find_body_start(&buf);
+        let body_start = head_end + 4;
         let head = &buf[..body_start];
         let raw_body = &buf[body_start..];
 
@@ -462,6 +577,115 @@ impl Proxy {
 
         Ok(ProxyResponse { status, body })
     }
+}
+
+/// RFC 9110 Section 5.6.2 HTTP token byte (`tchar`).
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Split a byte slice strictly on `b"\r\n"`.
+fn split_crlf(mut bytes: &[u8]) -> Vec<&[u8]> {
+    let mut lines = Vec::new();
+    while let Some(pos) = bytes.windows(2).position(|w| w == b"\r\n") {
+        lines.push(&bytes[..pos]);
+        bytes = &bytes[pos + 2..];
+    }
+    lines.push(bytes);
+    lines
+}
+
+/// Parse an HTTP/1.0 or HTTP/1.1 status line with a 3-digit status code in
+/// `200..=599` (rejecting `1xx` informational responses fail-closed) and no
+/// bare CR/LF/NUL bytes.
+fn parse_status_line_bytes(line: &[u8]) -> Option<u16> {
+    if line.iter().any(|&b| b == b'\r' || b == b'\n' || b == b'\0') {
+        return None;
+    }
+    let rest = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))?;
+    if rest.len() < 3
+        || !rest[0].is_ascii_digit()
+        || !rest[1].is_ascii_digit()
+        || !rest[2].is_ascii_digit()
+    {
+        return None;
+    }
+    if rest.len() > 3 && rest[3] != b' ' {
+        return None;
+    }
+    let code = ((rest[0] - b'0') as u16) * 100
+        + ((rest[1] - b'0') as u16) * 10
+        + ((rest[2] - b'0') as u16);
+    if !(200..=599).contains(&code) {
+        return None;
+    }
+    Some(code)
+}
+
+/// Strictly validate an HTTP response head (the slice before `\r\n\r\n`).
+/// Rejects bare CR/LF, `1xx` or non-HTTP/1.x status lines, `obs-fold`
+/// continuation headers, and header lines lacking a valid non-empty token name.
+fn validate_response_head(head: &[u8]) -> Result<u16, ProxyError> {
+    let lines = split_crlf(head);
+    let Some((&first, rest)) = lines.split_first() else {
+        return Err(ProxyError::Policy("empty response head; refusing".into()));
+    };
+    if first
+        .iter()
+        .any(|&b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(ProxyError::Policy(
+            "bare CR, LF, or NUL in response status line; refusing".into(),
+        ));
+    }
+    let status = parse_status_line_bytes(first).ok_or_else(|| {
+        ProxyError::Policy(
+            "response has unsupported or unparseable HTTP/1.x status line; refusing".into(),
+        )
+    })?;
+    for &line in rest {
+        if line.iter().any(|&b| b == b'\r' || b == b'\n' || b == b'\0') {
+            return Err(ProxyError::Policy(
+                "bare CR, LF, or NUL in response header; refusing".into(),
+            ));
+        }
+        if line.is_empty() || matches!(line[0], b' ' | b'\t') {
+            return Err(ProxyError::Policy(
+                "obs-fold or empty line in response header; refusing".into(),
+            ));
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err(ProxyError::Policy(
+                "malformed response header missing colon; refusing".into(),
+            ));
+        };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_http_tchar(b)) {
+            return Err(ProxyError::Policy(
+                "invalid response header field name; refusing".into(),
+            ));
+        }
+    }
+    Ok(status)
 }
 
 /// Turn a raw response body into the bytes safe to hand to the guest: decode
@@ -472,6 +696,43 @@ impl Proxy {
 /// across a chunk boundary, or one inside gzip, is not matched and reaches the
 /// guest intact). Fail closed rather than return bytes we cannot sanitize.
 pub fn decode_response_body(head: &[u8], raw_body: &[u8]) -> Result<Vec<u8>, ProxyError> {
+    // Defense in depth for direct callers of decode_response_body: reject bare
+    // CR/LF smuggling, obs-fold, or malformed header names even if called
+    // without validate_response_head (while still permitting a status-less head
+    // so header-only inputs are checked rather than silently skipped).
+    let trimmed = head
+        .strip_suffix(b"\r\n\r\n")
+        .or_else(|| head.strip_suffix(b"\r\n"))
+        .unwrap_or(head);
+    if !trimmed.is_empty() {
+        for (i, line) in split_crlf(trimmed).into_iter().enumerate() {
+            if line.iter().any(|&b| b == b'\r' || b == b'\n' || b == b'\0') {
+                return Err(ProxyError::Policy(
+                    "bare CR, LF, or NUL in response head; refusing".into(),
+                ));
+            }
+            if i == 0 && parse_status_line_bytes(line).is_some() {
+                continue;
+            }
+            if line.is_empty() || matches!(line[0], b' ' | b'\t') {
+                return Err(ProxyError::Policy(
+                    "obs-fold or empty line in response head; refusing".into(),
+                ));
+            }
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                return Err(ProxyError::Policy(
+                    "malformed header in response head; refusing".into(),
+                ));
+            };
+            let name = &line[..colon];
+            if name.is_empty() || !name.iter().all(|&b| is_http_tchar(b)) {
+                return Err(ProxyError::Policy(
+                    "invalid header name in response head; refusing".into(),
+                ));
+            }
+        }
+    }
+
     // Content-Encoding: inspect EVERY header line and comma-separated token.
     // Checking only the first header allowed `Content-Encoding: identity`
     // followed by `Content-Encoding: gzip` to smuggle compressed secrets past
@@ -520,37 +781,34 @@ pub fn decode_response_body(head: &[u8], raw_body: &[u8]) -> Result<Vec<u8>, Pro
 }
 
 /// Extract all header values matching `name` (case-insensitive) in order.
+/// Splits strictly on `\r\n` and skips any line containing bare CR/LF,
+/// `obs-fold` leading whitespace, or an invalid header token name.
 pub fn header_values(head: &[u8], name: &str) -> Vec<String> {
     let text = String::from_utf8_lossy(head);
     let mut out = Vec::new();
     for (i, line) in text.split("\r\n").enumerate() {
+        // Reject bare CR/LF inside a CRLF-delimited line (bare-LF smuggling).
+        if line.contains('\r') || line.contains('\n') {
+            continue;
+        }
         // Skip the status line — but only when line 0 actually IS one. The
         // old unconditional `.skip(1)` swallowed the first header of a
         // status-less response, hiding Content-Encoding/Transfer-Encoding
         // from the body-sanitization checks. Defense in depth: fetch()
         // already refuses a head with no parseable status line.
-        if i == 0 && is_status_line(line) {
+        if i == 0 && parse_status_line_bytes(line.as_bytes()).is_some() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(name) {
+            if !k.is_empty() && k.bytes().all(is_http_tchar) && k.eq_ignore_ascii_case(name) {
                 out.push(v.to_string());
             }
         }
     }
     out
-}
-
-/// True when `line` is a status line: the same shape `parse_status` accepts
-/// (an HTTP version token followed by a numeric status code). Kept in sync
-/// with `parse_status` so `header_values` skips exactly the line
-/// `parse_status` consumes — never a header.
-fn is_status_line(line: &str) -> bool {
-    let mut parts = line.split_whitespace();
-    match (parts.next(), parts.next()) {
-        (Some(proto), Some(code)) => proto.starts_with("HTTP/") && code.parse::<u16>().is_ok(),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -567,7 +825,11 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
     loop {
         // Chunk size line: "<hex>[;ext]\r\n".
         let line_end = find_crlf(body, pos)?;
-        let line = std::str::from_utf8(&body[pos..line_end]).ok()?;
+        let line_bytes = &body[pos..line_end];
+        if line_bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
+            return None;
+        }
+        let line = std::str::from_utf8(line_bytes).ok()?;
         let size_str = line.split(';').next().unwrap_or("").trim();
         // Strict hex digits only: `from_str_radix` also accepts a leading
         // `+`, and chunk sizes are defined as HEXDIG. Refuse anything else.
@@ -586,12 +848,24 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
         out.extend_from_slice(&body[pos..pos + size]);
         pos += size;
         if size == 0 {
-            // Terminating chunk: optional trailers, then a final CRLF.
-            // The payload is complete; anything after is trailers we drop.
-            return Some(out);
+            // Terminating chunk: must be followed immediately by final CRLF
+            // (empty trailers) or terminated trailer lines ending in \r\n\r\n.
+            let rest = &body[pos..];
+            if rest.starts_with(b"\r\n")
+                || find_head_end(rest).is_some_and(|end| {
+                    !split_crlf(&rest[..end])
+                        .iter()
+                        .any(|l| l.iter().any(|&b| b == b'\r' || b == b'\n'))
+                })
+            {
+                return Some(out);
+            }
+            return None;
         }
-        // Skip the CRLF after the chunk data.
-        find_crlf(body, pos)?;
+        // Require CRLF immediately after the chunk data (do not skip ahead).
+        if !body[pos..].starts_with(b"\r\n") {
+            return None;
+        }
         pos += 2;
     }
 }
@@ -601,25 +875,28 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
     (from..buf.len().saturating_sub(1)).find(|&i| buf[i] == b'\r' && buf[i + 1] == b'\n')
 }
 
-/// Find the start of the body in an HTTP response (after \r\n\r\n).
-fn find_body_start(buf: &[u8]) -> usize {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .unwrap_or(buf.len())
+/// Index of the `\r\n\r\n` header terminator, or None.
+fn find_head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Parse the HTTP status code from the response head. Requires a real
-/// status line ("HTTP/1.x <code> ..."): a header line whose second token
-/// happens to be numeric ("Content-Length: 404") is not a status line and
-/// must not pass the fail-closed gate in fetch().
+/// Find the start of the body in an HTTP response (after \r\n\r\n).
+#[cfg(test)]
+fn find_body_start(buf: &[u8]) -> usize {
+    find_head_end(buf).map(|p| p + 4).unwrap_or(buf.len())
+}
+
+/// Parse the HTTP status code from the response head. Splits strictly on
+/// `\r\n`, rejects bare CR/LF before the CRLF terminator, and requires a valid
+/// HTTP/1.0 or HTTP/1.1 status line with a 3-digit status code in `200..=599`.
 pub fn parse_status(buf: &[u8]) -> Option<u16> {
-    let head = String::from_utf8_lossy(&buf[..buf.len().min(200)]);
-    let first_line = head.lines().next()?;
-    if !is_status_line(first_line) {
+    let slice = &buf[..buf.len().min(4096)];
+    let first_end = find_crlf(slice, 0)?;
+    let first_line = &slice[..first_end];
+    if first_line.iter().any(|&b| b == b'\r' || b == b'\n') {
         return None;
     }
-    first_line.split_whitespace().nth(1)?.parse().ok()
+    parse_status_line_bytes(first_line)
 }
 
 /// Per-destination budgets (M2 damage bound). Returns false when over budget.
@@ -634,28 +911,88 @@ pub struct Budgets {
     persist_path: Option<PathBuf>,
 }
 
+#[cfg(unix)]
+struct BudgetFileLock {
+    file: fs::File,
+}
+
+#[cfg(unix)]
+impl BudgetFileLock {
+    fn acquire(path: &Path) -> anyhow::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let mut lock_os = path.as_os_str().to_owned();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| anyhow::anyhow!("lock open: {e}"))?;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(anyhow::anyhow!("flock: {err}"));
+        }
+        Ok(Self { file })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BudgetFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 impl Budgets {
     /// Create budgets with persistence to the given path. Loads existing
-    /// state if the file exists, otherwise starts fresh.
+    /// state if the file exists, otherwise starts fresh. Fails closed on I/O
+    /// errors such as `EACCES` rather than treating unreadable files as absent.
     pub fn with_path(path: &Path) -> anyhow::Result<Self> {
         let mut b = Self {
             bytes: HashMap::new(),
             requests: HashMap::new(),
             persist_path: Some(path.to_path_buf()),
         };
-        if path.exists() {
-            let data = fs::read(path).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            let saved: Budgets =
-                serde_json::from_slice(&data).map_err(|e| anyhow::anyhow!("deserialize: {e}"))?;
-            b.bytes = saved.bytes;
-            b.requests = saved.requests;
-        }
+        b.reload_from_disk()?;
         Ok(b)
     }
 
+    fn reload_from_disk(&mut self) -> anyhow::Result<()> {
+        let Some(path) = &self.persist_path else {
+            return Ok(());
+        };
+        match fs::read(path) {
+            Ok(data) => {
+                let saved: Budgets = serde_json::from_slice(&data)
+                    .map_err(|e| anyhow::anyhow!("deserialize: {e}"))?;
+                self.bytes = saved.bytes;
+                self.requests = saved.requests;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("io: {e}")),
+        }
+    }
+
     /// Persist current budget state to disk atomically + durably.
-    /// fsyncs the temp file before rename and (best-effort) the parent dir so a
-    /// crash cannot lose committed budget charges.
+    /// Writes to a unique `create_new` sibling temp file (`0600`), fsyncs it,
+    /// atomically renames over the target, and fsyncs the parent directory.
     fn save(&self) -> anyhow::Result<()> {
         let path = self
             .persist_path
@@ -663,28 +1000,48 @@ impl Budgets {
             .ok_or_else(|| anyhow::anyhow!("no persist path"))?;
         let data =
             serde_json::to_vec_pretty(self).map_err(|e| anyhow::anyhow!("serialize: {e}"))?;
-        // APPEND the suffix: with_extension REPLACES the last one, so two
-        // stores like a.jsonl.budget and a.budget would collide on a.tmp
-        // (the same bug the budget store's own naming had).
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut tmp_os = path.as_os_str().to_owned();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".tmp.{pid}.{seq}"));
         let tmp = PathBuf::from(tmp_os);
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            let mut f = fs::File::create(&tmp).map_err(|e| anyhow::anyhow!("io: {e}"))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| anyhow::anyhow!("io: {e}"))?;
+        let write_res: anyhow::Result<()> = (|| {
             f.write_all(&data).map_err(|e| anyhow::anyhow!("io: {e}"))?;
             f.sync_all().map_err(|e| anyhow::anyhow!("fsync: {e}"))?;
             // 0600 explicitly: the store is a DAMAGE BOUND — a local user who
-            // can edit it can reset the counters, and the creation mode is
-            // umask-derived (the audit log had the same hole).
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| anyhow::anyhow!("chmod: {e}"))?;
-        }
-        fs::rename(&tmp, path).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-        if let Some(parent) = path.parent() {
-            if let Ok(f) = fs::File::open(parent) {
-                let _ = f.sync_all();
+            // can edit it can reset the counters.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| anyhow::anyhow!("chmod: {e}"))?;
             }
+            Ok(())
+        })();
+        drop(f);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(anyhow::anyhow!("io: {e}"));
+        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(f) = fs::File::open(parent) {
+            let _ = f.sync_all();
         }
         Ok(())
     }
@@ -695,7 +1052,8 @@ impl Budgets {
     }
 
     /// Charge `bytes` + 1 request to `dest`. Returns Ok(false) when over budget.
-    /// Persist errors fail closed: the call returns Err and nothing is spent.
+    /// Serialized across processes with `flock` on Unix, uses checked overflow
+    /// math, and rolls back in-memory state if `save()` fails (fail-closed).
     pub fn check(
         &mut self,
         dest: &str,
@@ -703,32 +1061,77 @@ impl Budgets {
         max_bytes: u64,
         max_req: u64,
     ) -> anyhow::Result<bool> {
-        let b = self.bytes.entry(dest.to_string()).or_insert(0);
-        let r = self.requests.entry(dest.to_string()).or_insert(0);
-        // saturating_add: the counters come from a JSON budget file and can
-        // carry arbitrary values — plain `*b + bytes` wraps past u64::MAX and
-        // slid UNDER the limit, waving the charge through.
-        if *r >= max_req || b.saturating_add(bytes) > max_bytes {
-            return Ok(false);
+        #[cfg(unix)]
+        let _lock = match &self.persist_path {
+            Some(p) => Some(BudgetFileLock::acquire(p)?),
+            None => None,
+        };
+        if self.persist_path.is_some() {
+            self.reload_from_disk()?;
         }
-        *b += bytes;
-        *r += 1;
-        if let Some(_path) = &self.persist_path {
-            self.save()?; // fail-closed: a persist error denies the charge
+        let cur_b = self.bytes.get(dest).copied().unwrap_or(0);
+        let cur_r = self.requests.get(dest).copied().unwrap_or(0);
+        let Some(new_b) = cur_b.checked_add(bytes).filter(|&s| s <= max_bytes) else {
+            return Ok(false);
+        };
+        let Some(new_r) = cur_r.checked_add(1).filter(|&s| s <= max_req) else {
+            return Ok(false);
+        };
+        let prev_b = self.bytes.insert(dest.to_string(), new_b);
+        let prev_r = self.requests.insert(dest.to_string(), new_r);
+        if self.persist_path.is_some() {
+            if let Err(e) = self.save() {
+                match prev_b {
+                    Some(v) => {
+                        self.bytes.insert(dest.to_string(), v);
+                    }
+                    None => {
+                        self.bytes.remove(dest);
+                    }
+                }
+                match prev_r {
+                    Some(v) => {
+                        self.requests.insert(dest.to_string(), v);
+                    }
+                    None => {
+                        self.requests.remove(dest);
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(true)
     }
 
     /// Charge `bytes` to `dest` without counting a new request (true-up after
-    /// an already-authorized transaction). Fail-closed on persist error.
+    /// an already-authorized transaction). Serialized with `flock` on Unix and
+    /// fails closed with rollback on persist error.
     pub fn charge_bytes(&mut self, dest: &str, bytes: u64, max_bytes: u64) -> anyhow::Result<bool> {
-        let b = self.bytes.entry(dest.to_string()).or_insert(0);
-        if b.saturating_add(bytes) > max_bytes {
-            return Ok(false);
+        #[cfg(unix)]
+        let _lock = match &self.persist_path {
+            Some(p) => Some(BudgetFileLock::acquire(p)?),
+            None => None,
+        };
+        if self.persist_path.is_some() {
+            self.reload_from_disk()?;
         }
-        *b += bytes;
-        if let Some(_path) = &self.persist_path {
-            self.save()?;
+        let cur_b = self.bytes.get(dest).copied().unwrap_or(0);
+        let Some(new_b) = cur_b.checked_add(bytes).filter(|&s| s <= max_bytes) else {
+            return Ok(false);
+        };
+        let prev_b = self.bytes.insert(dest.to_string(), new_b);
+        if self.persist_path.is_some() {
+            if let Err(e) = self.save() {
+                match prev_b {
+                    Some(v) => {
+                        self.bytes.insert(dest.to_string(), v);
+                    }
+                    None => {
+                        self.bytes.remove(dest);
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(true)
     }
@@ -1142,14 +1545,18 @@ mod budget_tests {
     /// damage window.
     #[test]
     fn read_capped_stops_at_the_cap() {
+        let deadline = Instant::now() + Duration::from_secs(30);
         // Under the cap: the whole response arrives.
         let mut s = std::io::Cursor::new(vec![0u8; 100_000]);
-        assert_eq!(read_capped(&mut s, 200_000).unwrap().len(), 100_000);
+        assert_eq!(
+            read_capped(&mut s, 200_000, deadline).unwrap().len(),
+            100_000
+        );
 
         // Over the cap: denied, and the stream is NOT drained — the bound
         // bites during the transfer.
         let mut s = std::io::Cursor::new(vec![0u8; 100_000]);
-        let err = read_capped(&mut s, 10_000).unwrap_err();
+        let err = read_capped(&mut s, 10_000, deadline).unwrap_err();
         assert!(matches!(err, ProxyError::Budget(_)), "{err:?}");
         assert!(
             s.position() <= 10_000 + 4096,
@@ -1294,5 +1701,251 @@ mod budget_store_tests {
         assert_eq!(b.used_bytes("host2"), 500);
         assert!(!b.charge_bytes("host1", 501, 1000).unwrap());
         assert!(b.charge_bytes("host2", 1, 1000).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use toolcage_policy::load_yaml;
+
+    fn sample() -> Policy {
+        load_yaml(include_str!("../../../schemas/policy-v0.yaml")).unwrap()
+    }
+
+    #[test]
+    fn prx01_validate_response_head_rejects_smuggling_obs_fold_and_1xx() {
+        assert_eq!(
+            validate_response_head(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain").unwrap(),
+            200
+        );
+        assert_eq!(validate_response_head(b"HTTP/1.0 204").unwrap(), 204);
+        assert_eq!(validate_response_head(b"HTTP/1.1 599 Custom").unwrap(), 599);
+
+        let rejected: &[&[u8]] = &[
+            b"HTTP/1.1 100 Continue",
+            b"HTTP/1.1 101 Switching Protocols",
+            b"HTTP/2 200 OK",
+            b"HTTP/1.1 200 OK\nContent-Encoding: gzip",
+            b"HTTP/1.1 200 OK\r\nX-A: 1\nContent-Encoding: gzip",
+            b"HTTP/1.1 200 OK\r\nX-A: 1\rContent-Encoding: gzip",
+            b"HTTP/1.1 200 OK\r\nX-A: 1\r\n folded",
+            b"HTTP/1.1 200 OK\r\nX-A: 1\r\n\tfolded",
+            b"HTTP/1.1 200 OK\r\nBad Header: 1",
+            b"HTTP/1.1 200 OK\r\n: no-name",
+            b"HTTP/1.1 200 OK\r\nNoColonLine",
+            b"",
+        ];
+        for head in rejected {
+            assert!(
+                validate_response_head(head).is_err(),
+                "head must be rejected: {head:?}"
+            );
+        }
+
+        // Bare LF smuggling rejected by parse_status, header_values, and decode_response_body.
+        let bare_lf_status = b"HTTP/1.1 200 OK\nContent-Encoding: gzip\r\n\r\n";
+        assert_eq!(parse_status(bare_lf_status), None);
+        assert_eq!(parse_status(b"HTTP/1.1 100 Continue\r\n\r\n"), None);
+        let bare_lf_hdr = b"HTTP/1.1 200 OK\r\nX-A: 1\nContent-Encoding: gzip\r\n\r\n";
+        assert!(header_values(bare_lf_hdr, "x-a").is_empty());
+        assert!(decode_response_body(bare_lf_hdr, b"body").is_err());
+    }
+
+    #[test]
+    fn prx05_decode_chunked_enforces_exact_crlf_and_trailer_termination() {
+        // Garbage bytes between chunk payload and CRLF must be rejected.
+        assert_eq!(decode_chunked(b"4\r\ns3crXX\r\n0\r\n\r\n"), None);
+        // Terminating zero-chunk without final CRLF must be rejected.
+        assert_eq!(decode_chunked(b"4\r\ns3cr\r\n0\r\n"), None);
+        // Unterminated trailer block must be rejected.
+        assert_eq!(decode_chunked(b"4\r\ns3cr\r\n0\r\nX-Trailer: 1\r\n"), None);
+        // Properly terminated trailer block is accepted.
+        assert_eq!(
+            decode_chunked(b"4\r\ns3cr\r\n0\r\nX-Trailer: 1\r\n\r\n"),
+            Some(b"s3cr".to_vec())
+        );
+    }
+
+    #[test]
+    fn prx02_ipv4_ipv6_blocking_and_dual_stack_resolution() {
+        // RFC 2544 benchmarking 198.18.0.0/15 and RFC 6890 192.0.0.0/24.
+        assert!(is_blocked_ip(&"198.18.0.1".parse().unwrap()));
+        assert!(is_blocked_ip(&"198.19.255.254".parse().unwrap()));
+        assert!(!is_blocked_ip(&"198.20.0.1".parse().unwrap()));
+        assert!(is_blocked_ip(&"192.0.0.1".parse().unwrap()));
+        assert!(!is_blocked_ip(&"192.0.1.1".parse().unwrap()));
+
+        // IPv6 blocked ranges.
+        for addr in [
+            "::1",
+            "::",
+            "fd00:ec2::254",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "64:ff9b::169.254.169.254",
+            "2001:db8::1",
+            "::ffff:169.254.169.254",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ] {
+            let v6: Ipv6Addr = addr.parse().unwrap();
+            assert!(is_blocked_v6(&v6), "{addr} must be blocked");
+        }
+
+        // Global unicast IPv6 allowed; dual-stack prefers allowed IPv4.
+        let pub_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let pub_v4: IpAddr = "104.16.25.34".parse().unwrap();
+        let blocked_v6: IpAddr = "fd00:ec2::254".parse().unwrap();
+        let blocked_v4: IpAddr = "169.254.169.254".parse().unwrap();
+        assert!(!is_blocked_ip(&pub_v6));
+        assert_eq!(
+            select_allowed_ip("registry.npmjs.org", &[pub_v6, pub_v4]).unwrap(),
+            pub_v4
+        );
+        assert!(matches!(
+            select_allowed_ip("evil.test", &[blocked_v6, pub_v4]),
+            Err(ProxyError::BlockedIp(_))
+        ));
+        assert!(matches!(
+            select_allowed_ip("evil.test", &[pub_v6, blocked_v4]),
+            Err(ProxyError::BlockedIp(_))
+        ));
+    }
+
+    #[test]
+    fn prx03_destination_names_and_budget_key_canonicalize_scheme_and_port() {
+        let p = sample();
+        let names = destination_names(&p, "https://api.github.com:443");
+        assert!(names.iter().any(|n| n == "api.github.com"), "{names:?}");
+        assert!(names.iter().any(|n| n == "github"), "{names:?}");
+        assert!(names.iter().any(|n| n == "github.internal"), "{names:?}");
+
+        let alias_names = destination_names(&p, "https://github:443");
+        assert!(
+            alias_names.iter().any(|n| n == "api.github.com"),
+            "{alias_names:?}"
+        );
+        assert!(alias_names.iter().any(|n| n == "github"), "{alias_names:?}");
+
+        assert_eq!(budget_key("github"), "api.github.com");
+        assert_eq!(budget_key("github.internal"), "api.github.com");
+        assert_eq!(budget_key("API.GITHUB.COM"), "api.github.com");
+        assert_eq!(budget_key("https://api.github.com:443"), "api.github.com");
+        assert_eq!(budget_key("https://github:443"), "api.github.com");
+        assert_eq!(budget_key("registry"), "registry.npmjs.org");
+        assert_eq!(budget_key("http://example.com:8080"), "example.com");
+    }
+
+    #[test]
+    fn prx04_budget_checked_add_rollback_and_cross_instance_reload() {
+        // u64::MAX bounds must never wrap or panic.
+        let mut b = Budgets {
+            bytes: [("h".to_string(), u64::MAX - 5)].into(),
+            requests: [("h".to_string(), u64::MAX)].into(),
+            persist_path: None,
+        };
+        assert!(!b.check("h", 10, u64::MAX, u64::MAX).unwrap());
+        assert!(!b.charge_bytes("h", 10, u64::MAX).unwrap());
+        assert!(!b.check("h", 0, u64::MAX, u64::MAX).unwrap());
+
+        // Persist failure rolls back in-memory state.
+        let missing_parent = std::env::temp_dir()
+            .join(format!("tc-no-such-dir-{}", std::process::id()))
+            .join("sub")
+            .join("budgets.json");
+        let mut b_err = Budgets {
+            bytes: HashMap::new(),
+            requests: HashMap::new(),
+            persist_path: Some(missing_parent),
+        };
+        assert!(b_err.check("h", 10, 1000, 10).is_err());
+        assert_eq!(b_err.used_bytes("h"), 0);
+        assert!(!b_err.requests.contains_key("h"));
+        assert!(b_err.charge_bytes("h", 10, 1000).is_err());
+        assert_eq!(b_err.used_bytes("h"), 0);
+
+        // When lock succeeds but save fails (read-only dir, non-root), check and
+        // charge_bytes must roll back in-memory counters.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = std::env::temp_dir().join(format!(
+                "tc-budget-ro-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&ro_dir);
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let ro_path = ro_dir.join("budgets.json");
+            let ro_lock = ro_dir.join("budgets.json.lock");
+            std::fs::write(&ro_lock, b"").unwrap();
+            std::fs::set_permissions(&ro_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let mut b_ro = Budgets::with_path(&ro_path).unwrap();
+            assert!(b_ro.check("h", 42, 1000, 10).is_err());
+            assert_eq!(b_ro.used_bytes("h"), 0);
+            assert!(!b_ro.requests.contains_key("h"));
+            assert!(b_ro.charge_bytes("h", 42, 1000).is_err());
+            assert_eq!(b_ro.used_bytes("h"), 0);
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&ro_dir);
+        }
+
+        // Two instances sharing a store serialize via flock + reload_from_disk.
+        let dir = std::env::temp_dir().join(format!(
+            "tc-budget-flock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("budgets.json");
+        let mut b1 = Budgets::with_path(&path).unwrap();
+        let mut b2 = Budgets::with_path(&path).unwrap();
+        assert!(b1.check("api.github.com", 600, 1000, 10).unwrap());
+        assert!(!b2.check("api.github.com", 500, 1000, 10).unwrap());
+        assert!(b2.check("api.github.com", 400, 1000, 10).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Debug)]
+    struct SlowStream {
+        delay: Duration,
+    }
+
+    impl Read for SlowStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.delay);
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    impl Write for SlowStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl IoStream for SlowStream {}
+
+    #[test]
+    fn prx06_read_capped_enforces_overall_deadline() {
+        let mut s = SlowStream {
+            delay: Duration::from_millis(20),
+        };
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let err = read_capped(&mut s, 1024 * 1024, deadline).unwrap_err();
+        match err {
+            ProxyError::Io(msg) => assert!(
+                msg.contains("deadline exceeded"),
+                "expected deadline error, got: {msg}"
+            ),
+            other => panic!("expected ProxyError::Io deadline error, got: {other:?}"),
+        }
     }
 }

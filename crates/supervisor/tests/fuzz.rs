@@ -12,6 +12,7 @@ fn policy_never_panics_on_garbage() {
         "github\0evil",
     ] {
         let p = toolcage_policy::Policy {
+            version: 0,
             tool: "fuzz".into(),
             min_isolation: "tier0".into(),
             fs: Default::default(),
