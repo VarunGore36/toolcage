@@ -34,7 +34,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
-use ed25519_dalek::Verifier;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use toolcage_backend::{Backend, CommandResult, SessionSpec, Tier};
@@ -43,6 +42,34 @@ use toolcage_backend::{Backend, CommandResult, SessionSpec, Tier};
 /// guest's own argv bound is 64 x 4 KiB; 1 MiB is far above either and keeps
 /// a runaway request from being framed at all.
 const MAX_REQ_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Maximum Firecracker HTTP API response size (1 MiB).
+const MAX_HTTP_RESP_BYTES: usize = 1024 * 1024;
+
+/// Firecracker vsock port for the guest agent control channel.
+const GUEST_AGENT_VSOCK_PORT: u32 = 5000;
+
+/// Validate a Firecracker session / jailer ID (`1..=64` ASCII `[A-Za-z0-9-]`,
+/// starting with an ASCII alphanumeric character). Prevents path traversal in
+/// `/run/toolcage/{id}.sock` and CLI flag injection in `jailer --id`.
+fn validate_session_id(id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && id.len() <= 64,
+        "invalid session id length: must be 1..=64 bytes"
+    );
+    let bytes = id.as_bytes();
+    anyhow::ensure!(
+        bytes[0].is_ascii_alphanumeric(),
+        "invalid session id {id:?}: must start with ASCII alphanumeric"
+    );
+    anyhow::ensure!(
+        bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-'),
+        "invalid session id {id:?}: only ASCII [A-Za-z0-9-] allowed"
+    );
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Firecracker session configuration
@@ -100,6 +127,8 @@ impl FcConfig {
             "jailer".into(),
             "--id".into(),
             id.into(),
+            "--exec-file".into(),
+            "/usr/local/bin/firecracker".into(),
             "--uid".into(),
             self.jailer_uid.to_string(),
             "--gid".into(),
@@ -109,7 +138,6 @@ impl FcConfig {
             "--cgroup".into(),
             format!("cpu,cpuset:toolcage-{id}"),
             "--".into(),
-            "firecracker".into(),
             "--api-sock".into(),
             self.socket.clone(),
         ]
@@ -197,15 +225,16 @@ impl WarmPool {
             // The VM failed its per-session steps (drive attach / resume).
             // Discard it and stop its firecracker process — nothing else owns
             // the child, and dropping std::process::Child leaves it running.
-            let _ = paused.child.kill();
-            let _ = paused.child.wait();
-            let _ = std::fs::remove_file(&paused.socket_path);
+            self.discard(paused);
             return Err(e.context("warm-pool VM failed per-session uniqueness"));
         }
         Ok(paused)
     }
 
     pub fn hit_rate(&self) -> f64 {
+        if self.max == 0 {
+            return 0.0;
+        }
         self.free.len() as f64 / self.max as f64
     }
     pub fn len(&self) -> usize {
@@ -215,15 +244,21 @@ impl WarmPool {
         self.free.is_empty()
     }
 
-    /// Release a paused VM back to the warm pool.
-    /// Pauses the VM if it's running, then returns it to the free pool.
-    pub fn release(&mut self, mut vm: PausedVm) -> anyhow::Result<()> {
-        if vm.started {
-            vm.pause()?;
+    /// Discard a VM without ever re-pooling it: terminates and reaps the
+    /// firecracker process and removes its host-side API and vsock sockets.
+    pub fn discard(&mut self, mut vm: PausedVm) {
+        let _ = vm.child.kill();
+        let _ = vm.child.wait();
+        let _ = std::fs::remove_file(&vm.socket_path);
+        let _ = std::fs::remove_file(&vm.vsock_uds);
+    }
+}
+
+impl Drop for WarmPool {
+    fn drop(&mut self) {
+        while let Some(vm) = self.free.pop_front() {
+            self.discard(vm);
         }
-        // The VM is now paused and can be reused
-        self.free.push_back(vm);
-        Ok(())
     }
 }
 
@@ -244,6 +279,7 @@ impl PausedVm {
     /// Load the golden snapshot into a new paused microVM via Firecracker's
     /// REST API. Without firecracker/KVM this fails closed.
     fn from_snapshot(gi: &GoldenImage, id: &str) -> anyhow::Result<Self> {
+        validate_session_id(id)?;
         if !std::path::Path::new("/dev/kvm").exists() {
             bail!("Tier2 needs /dev/kvm (firecracker microVM)");
         }
@@ -255,30 +291,12 @@ impl PausedVm {
         {
             bail!("firecracker binary not installed; tier2 unavailable");
         }
-        let cfg = FcConfig::for_session(id, gi.manifest.mem_size_mib);
-        let socket_path = cfg.socket.clone();
-        let vsock_uds = cfg.vsock_uds_path();
-        let vsock_cid = cfg.vsock_cid;
-        // Launch the VM before configuring it: the REST calls below talk to a
-        // process that must already be listening on the API socket.
-        let child = spawn_firecracker(&cfg, id)?;
-
-        // Load the golden snapshot (VM stays paused: resume_vm=false).
-        let load = SnapshotLoad {
-            snapshot_path: gi.snapshot_path.clone(),
-            mem_file_path: gi.mem_file_path.clone(),
-            resume_vm: false,
-        };
-        // Integrity gate: verify the snapshot hash against the manifest BEFORE
-        // loading. Firecracker only checks a CRC (accidental corruption), so a
-        // tampered snapshot with a valid signature would otherwise load.
+        // Integrity gate: verify all 4 artifact hashes against the signed
+        // manifest BEFORE spawning firecracker. Firecracker only checks a CRC
+        // (accidental corruption), so tampered artifacts must fail before launch.
         verify_snapshot_hash(&gi.snapshot_path, &gi.manifest.snapshot_hash).with_context(|| {
             format!("snapshot hash verification failed for {}", gi.snapshot_path)
         })?;
-        // The mem file holds the guest's live RAM — where running code/state
-        // actually lives. Verify it (plus kernel and rootfs) the same way as the
-        // snapshot: a tampered mem file with an intact, correctly-signed manifest
-        // must not load silently.
         verify_snapshot_hash(&gi.mem_file_path, &gi.manifest.mem_file_hash).with_context(|| {
             format!("mem file hash verification failed for {}", gi.mem_file_path)
         })?;
@@ -288,27 +306,53 @@ impl PausedVm {
         verify_snapshot_hash(&gi.manifest.rootfs, &gi.manifest.rootfs_hash).with_context(|| {
             format!("rootfs hash verification failed for {}", gi.manifest.rootfs)
         })?;
-        let body = serde_json::to_vec(&load)?;
-        let resp = http_put(&socket_path, "/snapshot/load", &body)?;
-        let status = http_status(&resp)?;
-        anyhow::ensure!(
-            status == 200 || status == 204,
-            "snapshot load failed: HTTP {status}"
-        );
 
-        // Configure the vsock device for this session's CID.
-        let vsock = VsockConfig {
-            vsock_id: "vsock0".into(),
-            guest_cid: vsock_cid,
-            uds_path: vsock_uds.clone(),
-        };
-        let body = serde_json::to_vec(&vsock)?;
-        let resp = http_put(&socket_path, "/vsock/vsock0", &body)?;
-        let status = http_status(&resp)?;
-        anyhow::ensure!(
-            status == 200 || status == 204,
-            "vsock configure failed: HTTP {status}"
-        );
+        let cfg = FcConfig::for_session(id, gi.manifest.mem_size_mib);
+        let socket_path = cfg.socket.clone();
+        let vsock_uds = cfg.vsock_uds_path();
+        let vsock_cid = cfg.vsock_cid;
+        // Launch the VM before configuring it: the REST calls below talk to a
+        // process that must already be listening on the API socket.
+        let mut child = spawn_firecracker(&cfg, id)?;
+
+        let setup = (|| -> anyhow::Result<()> {
+            // Load the golden snapshot (VM stays paused: resume_vm=false).
+            let load = SnapshotLoad {
+                snapshot_path: gi.snapshot_path.clone(),
+                mem_file_path: gi.mem_file_path.clone(),
+                resume_vm: false,
+            };
+            let body = serde_json::to_vec(&load)?;
+            let resp = http_put(&socket_path, "/snapshot/load", &body)?;
+            let status = http_status(&resp)?;
+            anyhow::ensure!(
+                status == 200 || status == 204,
+                "snapshot load failed: HTTP {status}"
+            );
+
+            // Configure the vsock device for this session's CID.
+            let vsock = VsockConfig {
+                vsock_id: "vsock0".into(),
+                guest_cid: vsock_cid,
+                uds_path: vsock_uds.clone(),
+            };
+            let body = serde_json::to_vec(&vsock)?;
+            let resp = http_put(&socket_path, "/vsock", &body)?;
+            let status = http_status(&resp)?;
+            anyhow::ensure!(
+                status == 200 || status == 204,
+                "vsock configure failed: HTTP {status}"
+            );
+            Ok(())
+        })();
+
+        if let Err(e) = setup {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = std::fs::remove_file(&vsock_uds);
+            return Err(e);
+        }
 
         Ok(PausedVm {
             id: id.to_string(),
@@ -327,7 +371,7 @@ impl PausedVm {
     /// 3. Reset wall clock (snapshot froze it).
     /// 4. Re-establish vsock control channel (closed on restore).
     pub fn apply_uniqueness(&mut self, _session: &str, workspace: &str) -> anyhow::Result<()> {
-        // 1. Attach workspace drive (writable, per-session).
+        // 1. Update workspace drive backing file via Firecracker PATCH /drives/workspace.
         let ws_drive = DriveConfig {
             drive_id: "workspace".into(),
             path_on_host: workspace.to_string(),
@@ -335,7 +379,7 @@ impl PausedVm {
             is_read_only: false,
         };
         let body = serde_json::to_vec(&ws_drive)?;
-        let resp = http_put(&self.socket_path, "/drive/workspace", &body)?;
+        let resp = http_patch(&self.socket_path, "/drives/workspace", &body)?;
         let status = http_status(&resp)?;
         anyhow::ensure!(
             status == 200 || status == 204,
@@ -429,10 +473,19 @@ fn api_socket_ready(path: &str, child: &mut std::process::Child) -> bool {
     if !md.file_type().is_socket() {
         return false;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions and never fails.
+        if md.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+    }
     matches!(child.try_wait(), Ok(None))
 }
 
 fn spawn_firecracker(cfg: &FcConfig, id: &str) -> anyhow::Result<std::process::Child> {
+    validate_session_id(id)?;
     let argv = cfg.jailer_argv(id);
     let mut cmd = std::process::Command::new(&argv[0]);
     cmd.args(&argv[1..])
@@ -446,11 +499,21 @@ fn spawn_firecracker(cfg: &FcConfig, id: &str) -> anyhow::Result<std::process::C
     // The REST API only exists once the process is listening on the socket.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
+        if let Some(st) = child.try_wait()? {
+            let _ = std::fs::remove_file(&cfg.socket);
+            bail!(
+                "firecracker/jailer exited prematurely with status {st} before binding {}",
+                cfg.socket
+            );
+        }
         if api_socket_ready(&cfg.socket, &mut child) {
             return Ok(child);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&cfg.socket);
     bail!(
         "firecracker API socket never appeared at {} (is firecracker + jailer installed?)",
         cfg.socket
@@ -528,7 +591,7 @@ impl GoldenImage {
             .try_into()
             .map_err(|_| anyhow::anyhow!("bad signature length"))?;
         let sig = ed25519_dalek::Signature::from_bytes(&sig_array);
-        vk.verify(manifest_hash.as_slice(), &sig)
+        vk.verify_strict(manifest_hash.as_slice(), &sig)
             .map_err(|_| anyhow::anyhow!("golden image signature verification failed"))?;
 
         Ok(Self {
@@ -584,11 +647,22 @@ pub fn snapshot_create(
     Ok(())
 }
 
-/// Verify a snapshot file's sha256 against the manifest hash.
+/// Verify a snapshot file's sha256 against the manifest hash (streamed in 64 KiB chunks).
 pub fn verify_snapshot_hash(snapshot_path: &str, expected_hash: &str) -> anyhow::Result<()> {
-    let data =
-        std::fs::read(snapshot_path).with_context(|| format!("read snapshot {snapshot_path}"))?;
-    let actual = sha2::Sha256::digest(&data);
+    let mut file = std::fs::File::open(snapshot_path)
+        .with_context(|| format!("open snapshot {snapshot_path}"))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read snapshot {snapshot_path}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hasher.finalize();
     let actual_hex = hex_encode(&actual);
     anyhow::ensure!(
         actual_hex.eq_ignore_ascii_case(expected_hash),
@@ -683,7 +757,12 @@ fn http_request(
     stream.write_all(body)?;
 
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp)?;
+    std::io::Read::take(&mut stream, (MAX_HTTP_RESP_BYTES + 1) as u64).read_to_end(&mut resp)?;
+    anyhow::ensure!(
+        resp.len() <= MAX_HTTP_RESP_BYTES,
+        "firecracker HTTP response exceeded {} bytes",
+        MAX_HTTP_RESP_BYTES
+    );
     Ok(resp)
 }
 
@@ -700,7 +779,12 @@ fn http_get(socket_path: &str, path: &str) -> anyhow::Result<Vec<u8>> {
     stream.write_all(req.as_bytes())?;
 
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp)?;
+    std::io::Read::take(&mut stream, (MAX_HTTP_RESP_BYTES + 1) as u64).read_to_end(&mut resp)?;
+    anyhow::ensure!(
+        resp.len() <= MAX_HTTP_RESP_BYTES,
+        "firecracker HTTP response exceeded {} bytes",
+        MAX_HTTP_RESP_BYTES
+    );
     Ok(resp)
 }
 
@@ -719,6 +803,11 @@ fn http_status(resp: &[u8]) -> anyhow::Result<u16> {
         .split(|b| *b == b'\n')
         .next()
         .ok_or_else(|| anyhow::anyhow!("empty HTTP response"))?;
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    anyhow::ensure!(
+        first_line.starts_with(b"HTTP/1."),
+        "malformed HTTP status line"
+    );
     let code_bytes = first_line
         .splitn(3, |b| *b == b' ')
         .nth(1)
@@ -740,9 +829,18 @@ pub struct FcVm {
     pub vsock_uds: PathBuf,
     pub vsock_cid: u32,
     pub mem_mib: u64,
-    /// The firecracker/jailer process. Owned so destroy() can stop it —
+    /// The firecracker/jailer process. Owned so destroy() and Drop can stop it —
     /// nothing ever launched a VM before, and so nothing ever stopped one.
     pub child: std::process::Child,
+}
+
+impl Drop for FcVm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_file(&self.vsock_uds);
+    }
 }
 
 /// Claim a session VM from the warm pool, or boot a fresh one when the pool
@@ -821,7 +919,7 @@ fn configure_and_start(
         is_read_only: true,
     };
     let body = serde_json::to_vec(&root_drive)?;
-    let resp = http_put(socket, "/drive/rootfs", &body)?;
+    let resp = http_put(socket, "/drives/rootfs", &body)?;
     let status = http_status(&resp)?;
     anyhow::ensure!(
         status == 200 || status == 204,
@@ -836,7 +934,7 @@ fn configure_and_start(
         is_read_only: false,
     };
     let body = serde_json::to_vec(&ws_drive)?;
-    let resp = http_put(socket, "/drive/workspace", &body)?;
+    let resp = http_put(socket, "/drives/workspace", &body)?;
     let status = http_status(&resp)?;
     anyhow::ensure!(
         status == 200 || status == 204,
@@ -850,7 +948,7 @@ fn configure_and_start(
         uds_path: cfg.vsock_uds_path(),
     };
     let body = serde_json::to_vec(&vsock)?;
-    let resp = http_put(socket, "/vsock/vsock0", &body)?;
+    let resp = http_put(socket, "/vsock", &body)?;
     let status = http_status(&resp)?;
     anyhow::ensure!(
         status == 200 || status == 204,
@@ -877,12 +975,19 @@ impl FcVm {
     /// drives, vsock, then start.
     fn boot(id: &str, cfg: &FcConfig, workspace_host_path: &str) -> anyhow::Result<Self> {
         // 0. Launch the VM, then configure and start it over the API.
-        let child = spawn_firecracker(cfg, id)?;
-        configure_and_start(&cfg.socket, cfg, workspace_host_path)?;
+        let mut child = spawn_firecracker(cfg, id)?;
+        let vsock_uds = cfg.vsock_uds_path();
+        if let Err(e) = configure_and_start(&cfg.socket, cfg, workspace_host_path) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&cfg.socket);
+            let _ = std::fs::remove_file(&vsock_uds);
+            return Err(e);
+        }
         Ok(FcVm {
             id: id.to_string(),
             socket_path: PathBuf::from(&cfg.socket),
-            vsock_uds: PathBuf::from(cfg.vsock_uds_path()),
+            vsock_uds: PathBuf::from(vsock_uds),
             vsock_cid: cfg.vsock_cid,
             mem_mib: cfg.mem_mb,
             child,
@@ -905,13 +1010,25 @@ impl FcVm {
         timeout_secs: u64,
         cap: usize,
     ) -> anyhow::Result<CommandResult> {
-        // Guest agent protocol: Exec request as JSON-RPC-like frame. Built
-        // (and bounded) BEFORE dialing: the frame length is a u32, so a huge
-        // argv must be refused, not wrapped into a short frame.
-        let exec_req = serde_json::json!({
-            "op": "Exec",
-            "argv": argv,
-        });
+        // Guest agent protocol: validated GuestMsg built and size-bounded BEFORE
+        // dialing so runaway or disallowed requests fail closed locally.
+        let candidate_id = format!("exec-{}", self.id);
+        let msg_id = if candidate_id.len() <= 64
+            && candidate_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+        {
+            candidate_id
+        } else {
+            "exec".to_string()
+        };
+        let exec_req = toolcage_guest_agent::GuestMsg {
+            id: msg_id,
+            op: toolcage_guest_agent::GuestOp::Exec {
+                argv: argv.to_vec(),
+                env_refs: Vec::new(),
+            },
+        };
         let req_bytes = serde_json::to_vec(&exec_req)?;
         anyhow::ensure!(
             req_bytes.len() <= MAX_REQ_FRAME_BYTES,
@@ -919,6 +1036,18 @@ impl FcVm {
             req_bytes.len(),
             MAX_REQ_FRAME_BYTES
         );
+        toolcage_guest_agent::validate(&exec_req)?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        let remaining = || -> anyhow::Result<Duration> {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                anyhow::bail!("guest vsock exec timed out");
+            }
+            Ok(deadline
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1)))
+        };
 
         let mut stream = UnixStream::connect(&self.vsock_uds).with_context(|| {
             format!(
@@ -926,25 +1055,99 @@ impl FcVm {
                 self.vsock_uds.display()
             )
         })?;
-        stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(timeout_secs)))?;
 
-        // Length-prefixed frame: 4-byte big-endian length + payload
+        // Firecracker host-initiated vsock UDS handshake: send `CONNECT <port>\n`
+        // and require a newline-terminated `OK <host_port>\n` response (<= 256 bytes).
+        let connect_cmd = format!("CONNECT {GUEST_AGENT_VSOCK_PORT}\n");
+        let connect_bytes = connect_cmd.as_bytes();
+        let mut hs_written = 0usize;
+        while hs_written < connect_bytes.len() {
+            stream.set_write_timeout(Some(remaining()?))?;
+            match stream.write(&connect_bytes[hs_written..]) {
+                Ok(0) => anyhow::bail!("vsock handshake closed during CONNECT"),
+                Ok(n) => hs_written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut hs_resp = Vec::with_capacity(32);
+        let mut hs_byte = [0u8; 1];
+        loop {
+            stream.set_read_timeout(Some(remaining()?))?;
+            match stream.read(&mut hs_byte) {
+                Ok(0) => anyhow::bail!("vsock handshake closed prematurely"),
+                Ok(_) => {
+                    hs_resp.push(hs_byte[0]);
+                    if hs_byte[0] == b'\n' {
+                        break;
+                    }
+                    anyhow::ensure!(hs_resp.len() < 256, "vsock handshake response too long");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::ensure!(
+            hs_resp.starts_with(b"OK "),
+            "vsock handshake rejected: {:?}",
+            String::from_utf8_lossy(&hs_resp)
+        );
+
+        // Length-prefixed frame: 4-byte big-endian length + payload.
         let mut frame = Vec::with_capacity(4 + req_bytes.len());
         frame.extend_from_slice(&(req_bytes.len() as u32).to_be_bytes());
         frame.extend_from_slice(&req_bytes);
-        stream.write_all(&frame)?;
+        let mut written = 0usize;
+        while written < frame.len() {
+            stream.set_write_timeout(Some(remaining()?))?;
+            match stream.write(&frame[written..]) {
+                Ok(0) => anyhow::bail!("guest vsock closed while writing request"),
+                Ok(n) => written += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
 
-        // Read response frame
+        // Read 4-byte big-endian response length within wall-clock deadline.
         let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf)?;
+        let mut len_read = 0usize;
+        while len_read < 4 {
+            stream.set_read_timeout(Some(remaining()?))?;
+            match stream.read(&mut len_buf[len_read..]) {
+                Ok(0) => anyhow::bail!("guest vsock closed while reading response length"),
+                Ok(n) => len_read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
         let payload_len = u32::from_be_bytes(len_buf) as usize;
+        let max_frame = cap
+            .saturating_mul(2)
+            .saturating_add(4096)
+            .min(16 * 1024 * 1024);
         anyhow::ensure!(
-            payload_len <= cap + 4096,
-            "guest response too large: {payload_len} bytes"
+            payload_len <= max_frame,
+            "guest response too large: {payload_len} bytes (max {max_frame})"
         );
-        let mut payload = vec![0u8; payload_len];
-        stream.read_exact(&mut payload)?;
+        // Read response payload in <= 64 KiB chunks so a guest advertising a
+        // huge frame length cannot trigger a large upfront allocation before
+        // sending data.
+        let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
+        let mut chunk = [0u8; 64 * 1024];
+        while payload.len() < payload_len {
+            stream.set_read_timeout(Some(remaining()?))?;
+            let want = (payload_len - payload.len()).min(chunk.len());
+            match stream.read(&mut chunk[..want]) {
+                Ok(0) => anyhow::bail!(
+                    "guest vsock closed prematurely: read {} of {} bytes",
+                    payload.len(),
+                    payload_len
+                ),
+                Ok(n) => payload.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
 
         // The reply is GUEST-controlled: validate it strictly. exit_code was
         // `as_i64().map(|v| v as i32)` — 2^32 truncates to 0, so a guest could
@@ -1075,6 +1278,12 @@ impl Backend for FcBackend {
     }
 
     fn create(&mut self, spec: &SessionSpec) -> anyhow::Result<()> {
+        validate_session_id(&spec.id)?;
+        anyhow::ensure!(
+            !self.vms.contains_key(&spec.id),
+            "session {} already exists",
+            spec.id
+        );
         anyhow::ensure!(
             self.kvm_present,
             "Tier2 needs /dev/kvm (firecracker microVM)"
@@ -1095,17 +1304,23 @@ impl Backend for FcBackend {
         // fails is an error, not a silent fallback.
         let proposal = FcConfig::for_session(&spec.id, spec.mem_mb).vsock_cid;
         let allocated = self.allocate_cid(proposal)?;
-        let vm = claim_or_boot(&mut self.pool, spec, allocated)?;
+        let vm = match claim_or_boot(&mut self.pool, spec, allocated) {
+            Ok(vm) => vm,
+            Err(e) => {
+                self.free_cid(allocated);
+                return Err(e);
+            }
+        };
         // A pool VM carries the CID its snapshot was warmed with: re-register
         // under the real value, and refuse a pool VM whose CID collides with
-        // a running session (fail closed, then destroy the VM below).
+        // a running session (fail closed, killing the VM via Drop before bail).
         if vm.vsock_cid != allocated {
-            self.used_cids.remove(&allocated);
-            anyhow::ensure!(
-                !self.used_cids.contains(&vm.vsock_cid),
-                "pool VM vsock CID {} collides with a running session",
-                vm.vsock_cid
-            );
+            self.free_cid(allocated);
+            if self.used_cids.contains(&vm.vsock_cid) {
+                let colliding = vm.vsock_cid;
+                drop(vm);
+                anyhow::bail!("pool VM vsock CID {colliding} collides with a running session");
+            }
             self.used_cids.insert(vm.vsock_cid);
         }
         self.vms.insert(spec.id.clone(), vm);
@@ -1117,8 +1332,8 @@ impl Backend for FcBackend {
             // Free the CID first: the allocator refuses collisions, so a
             // leaked CID is a permanently lost control channel.
             self.free_cid(vm.vsock_cid);
-            // Ask the guest to stop (best effort) ...
-            let stop = serde_json::json!({ "action_type": "InstanceStop" });
+            // Ask the guest to stop (best effort) via Firecracker SendCtrlAltDel...
+            let stop = serde_json::json!({ "action_type": "SendCtrlAltDel" });
             let body = serde_json::to_vec(&stop)?;
             let _ = http_put(vm.socket_path.to_string_lossy().as_ref(), "/actions", &body);
             // ... then actually stop the firecracker/jailer process. It was
@@ -1126,8 +1341,9 @@ impl Backend for FcBackend {
             // kept consuming a vCPU/RAM forever.
             let _ = vm.child.kill();
             let _ = vm.child.wait();
-            // Drop the host-side API socket for this VM.
+            // Drop the host-side API and vsock sockets for this VM.
             let _ = std::fs::remove_file(&vm.socket_path);
+            let _ = std::fs::remove_file(&vm.vsock_uds);
         }
         // Return VM to pool or discard (never re-pool dirty sessions per plan).
         Ok(())
@@ -1287,8 +1503,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// One-shot mock guest agent: consumes the request frame, replies with
-    /// `reply` framed the way the protocol expects.
+    /// One-shot mock guest agent: performs Firecracker vsock CONNECT handshake,
+    /// consumes the request frame, replies with `reply` framed the way the protocol expects.
     fn mock_guest_reply(
         tag: &str,
         reply: serde_json::Value,
@@ -1303,17 +1519,29 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                // consume the request frame (best effort)
-                let mut len = [0u8; 4];
-                if stream.read_exact(&mut len).is_ok() {
-                    let n = u32::from_be_bytes(len) as usize;
-                    let mut body = vec![0u8; n];
-                    let _ = stream.read_exact(&mut body);
+                // Read Firecracker vsock `CONNECT <port>\n` handshake line.
+                let mut hs = Vec::new();
+                let mut b = [0u8; 1];
+                while stream.read_exact(&mut b).is_ok() {
+                    hs.push(b[0]);
+                    if b[0] == b'\n' || hs.len() >= 256 {
+                        break;
+                    }
                 }
-                let payload = serde_json::to_vec(&reply).unwrap();
-                let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
-                frame.extend_from_slice(&payload);
-                let _ = stream.write_all(&frame);
+                if hs.starts_with(b"CONNECT ") {
+                    let _ = stream.write_all(b"OK 5000\n");
+                    // Consume the 4-byte length-prefixed request frame.
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).is_ok() {
+                        let n = u32::from_be_bytes(len) as usize;
+                        let mut body = vec![0u8; n];
+                        let _ = stream.read_exact(&mut body);
+                    }
+                    let payload = serde_json::to_vec(&reply).unwrap();
+                    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+                    frame.extend_from_slice(&payload);
+                    let _ = stream.write_all(&frame);
+                }
             }
         });
         (sock_path, handle)
@@ -1549,6 +1777,191 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn warm_pool_discard_and_drop_kill_children_and_remove_sockets() {
+        let dir = std::env::temp_dir().join(format!("tc-fc-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // FC-01: WarmPool::discard kills child, removes both sockets, never re-pools.
+        let sock1 = dir.join("p1.sock");
+        let vsock1 = dir.join("p1.vsock");
+        std::fs::write(&sock1, b"").unwrap();
+        std::fs::write(&vsock1, b"").unwrap();
+        let child1 = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid1 = child1.id();
+        let mut pool = WarmPool::new(2);
+        pool.discard(PausedVm {
+            id: "pool-1".into(),
+            socket_path: sock1.display().to_string(),
+            vsock_uds: vsock1.display().to_string(),
+            vsock_cid: 3,
+            started: false,
+            child: child1,
+        });
+        assert!(pool.is_empty(), "discard must never re-pool a VM");
+        assert!(!std::path::Path::new(&format!("/proc/{pid1}")).exists());
+        assert!(!sock1.exists());
+        assert!(!vsock1.exists());
+
+        // WarmPool::drop cleans up remaining queued VMs.
+        let sock2 = dir.join("p2.sock");
+        let vsock2 = dir.join("p2.vsock");
+        std::fs::write(&sock2, b"").unwrap();
+        std::fs::write(&vsock2, b"").unwrap();
+        let child2 = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid2 = child2.id();
+        pool.free.push_back(PausedVm {
+            id: "pool-2".into(),
+            socket_path: sock2.display().to_string(),
+            vsock_uds: vsock2.display().to_string(),
+            vsock_cid: 4,
+            started: false,
+            child: child2,
+        });
+        drop(pool);
+        assert!(!std::path::Path::new(&format!("/proc/{pid2}")).exists());
+        assert!(!sock2.exists());
+        assert!(!vsock2.exists());
+
+        // FcVm::drop kills child and removes sockets.
+        let sock3 = dir.join("v3.sock");
+        let vsock3 = dir.join("v3.vsock");
+        std::fs::write(&sock3, b"").unwrap();
+        std::fs::write(&vsock3, b"").unwrap();
+        let child3 = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid3 = child3.id();
+        let vm3 = FcVm {
+            id: "v3".into(),
+            socket_path: sock3.clone(),
+            vsock_uds: vsock3.clone(),
+            vsock_cid: 5,
+            mem_mib: 128,
+            child: child3,
+        };
+        drop(vm3);
+        assert!(!std::path::Path::new(&format!("/proc/{pid3}")).exists());
+        assert!(!sock3.exists());
+        assert!(!vsock3.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_session_id_rejects_traversal_and_bad_chars() {
+        let max_id = "a".repeat(64);
+        let too_long = "a".repeat(65);
+        for good in ["s1", "session-01", "A9-z", max_id.as_str()] {
+            assert!(validate_session_id(good).is_ok(), "id {good:?} must pass");
+        }
+        for bad in [
+            "",
+            "-leading-dash",
+            "../evil",
+            "a/b",
+            "a_b",
+            "a b",
+            "a\0b",
+            too_long.as_str(),
+        ] {
+            assert!(validate_session_id(bad).is_err(), "id {bad:?} must fail");
+        }
+
+        // FcBackend::create rejects bad session IDs fail-closed before KVM/CID work.
+        let mut backend = FcBackend::new();
+        let bad_spec = SessionSpec {
+            id: "../escape".into(),
+            tier: Tier::Tier2,
+            mem_mb: 128,
+            cpu_millis: 0,
+            workspace_mb: 0,
+            workspace: "/tmp".into(),
+        };
+        let err = backend.create(&bad_spec).unwrap_err().to_string();
+        assert!(err.contains("invalid session id"), "{err}");
+
+        // Duplicate session ID is rejected before allocating another CID.
+        let dup_vm = fake_vm("/tmp/tc-fc-dup.sock");
+        backend.vms.insert("dup-session".into(), dup_vm);
+        let dup_spec = SessionSpec {
+            id: "dup-session".into(),
+            tier: Tier::Tier2,
+            mem_mb: 128,
+            cpu_millis: 0,
+            workspace_mb: 0,
+            workspace: "/tmp".into(),
+        };
+        let err = backend.create(&dup_spec).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn exec_vsock_handles_zero_timeout_and_max_cap_and_validates_msg() {
+        let (sock, h) = mock_guest_reply(
+            "zero-timeout-max-cap",
+            serde_json::json!({"exit_code": 0, "stdout": "ok", "stderr": ""}),
+        );
+        let vm = fake_vm(&sock);
+        let res = vm
+            .exec_vsock(&["/bin/true".to_string()], 0, usize::MAX)
+            .expect("timeout_secs=0 and cap=usize::MAX must not fail or overflow");
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.stdout, b"ok");
+        let _ = h.join();
+
+        // GuestMsg validation blocks shell inline commands before dialing.
+        let shell_err = vm
+            .exec_vsock(
+                &["/bin/sh".to_string(), "-c".to_string(), "id".to_string()],
+                5,
+                4096,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            shell_err.contains("shell inline code"),
+            "exec_vsock must validate GuestMsg: {shell_err}"
+        );
+        drop(vm);
+        if let Some(parent) = std::path::Path::new(&sock).parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+
+        // Verify jailer_argv passes --exec-file before -- and no duplicate firecracker after --.
+        let cfg = FcConfig::for_session("s1", 256);
+        let argv = cfg.jailer_argv("s1");
+        let sep = argv.iter().position(|a| a == "--").unwrap();
+        assert!(argv[..sep].contains(&"--exec-file".to_string()));
+        assert!(argv[..sep].contains(&"/usr/local/bin/firecracker".to_string()));
+        assert_eq!(
+            &argv[sep + 1..],
+            &["--api-sock".to_string(), cfg.socket.clone()]
+        );
+    }
+
+    #[test]
+    fn http_status_handles_reasonless_and_rejects_non_http() {
+        assert_eq!(http_status(b"HTTP/1.1 204\r\n\r\n").unwrap(), 204);
+        assert_eq!(http_status(b"HTTP/1.0 200\r\n\r\n").unwrap(), 200);
+        assert!(http_status(b"GARBAGE 200 OK\r\n\r\n").is_err());
+        assert!(http_status(b"").is_err());
+    }
+
+    #[test]
+    fn warm_pool_zero_max_hit_rate_is_zero() {
+        let pool = WarmPool::new(0);
+        assert_eq!(pool.hit_rate(), 0.0);
+    }
 }
 
 #[cfg(test)]
@@ -1680,7 +2093,15 @@ mod order_tests {
             "InstanceStart must come last: {paths:?}"
         );
         assert!(
-            paths.contains(&"/vsock/vsock0".to_string()),
+            paths.contains(&"/drives/rootfs".to_string()),
+            "rootfs drive must be configured: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"/drives/workspace".to_string()),
+            "workspace drive must be configured: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"/vsock".to_string()),
             "vsock must be configured: {paths:?}"
         );
         let _ = std::fs::remove_dir_all(std::path::Path::new(&sock_path).parent().unwrap());
@@ -1714,9 +2135,10 @@ mod order_tests {
         let paths: Vec<String> = seen.iter().map(|r| r.path.clone()).collect();
         assert_eq!(
             paths,
-            vec!["/drive/workspace".to_string(), "/vm".to_string()],
-            "apply_uniqueness must PATCH /vm to resume a restored VM: {seen:?}"
+            vec!["/drives/workspace".to_string(), "/vm".to_string()],
+            "apply_uniqueness must PATCH /drives/workspace and /vm to resume a restored VM: {seen:?}"
         );
+        assert_eq!(seen[0].method, "PATCH");
         let resume = &seen[1];
         assert_eq!(resume.method, "PATCH");
         assert!(
@@ -1906,7 +2328,7 @@ mod escape_tests {
             );
         }
         assert!(
-            paths.contains(&"/vsock/vsock0".to_string()),
+            paths.contains(&"/vsock".to_string()),
             "vsock is the guest's only channel: {paths:?}"
         );
         let _ = std::fs::remove_dir_all(std::path::Path::new(&sock_path).parent().unwrap());
@@ -2103,7 +2525,7 @@ mod exfil_tests {
             );
         }
         assert!(
-            paths.contains(&"/vsock/vsock0".to_string()),
+            paths.contains(&"/vsock".to_string()),
             "vsock is the guest's only channel: {paths:?}"
         );
         let _ = std::fs::remove_dir_all(std::path::Path::new(&sock_path).parent().unwrap());
@@ -2401,7 +2823,7 @@ pub mod snapshot {
     use anyhow::Result;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::SystemTime;
 
     /// Configuration for snapshot retention policy.
     #[derive(Debug, Clone)]
@@ -2436,17 +2858,30 @@ pub mod snapshot {
     /// List all snapshot files in a directory.
     pub fn list_snapshots(dir: &Path) -> Result<Vec<SnapshotInfo>> {
         use sha2::{Digest, Sha256};
+        use std::io::Read;
         let mut snapshots = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("snap") {
-                let metadata = fs::metadata(&path)?;
-                let created_at = metadata.created().unwrap_or(UNIX_EPOCH);
+                let metadata = fs::symlink_metadata(&path)?;
+                if !metadata.is_file() {
+                    continue;
+                }
+                let created_at = metadata.created().or_else(|_| metadata.modified())?;
                 let size_bytes = metadata.len();
-                // Compute hash
-                let data = fs::read(&path)?;
-                let hash = hex::encode(Sha256::digest(&data));
+                // Compute hash in 64 KiB chunks.
+                let mut file = fs::File::open(&path)?;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                let hash = hex::encode(hasher.finalize());
                 snapshots.push(SnapshotInfo {
                     path,
                     created_at,
@@ -2514,7 +2949,12 @@ pub mod snapshot {
             if res != 0 {
                 return Err(anyhow::anyhow!("statvfs failed"));
             }
-            let free = stat.f_bsize as u64 * stat.f_bavail as u64;
+            let bs = if stat.f_frsize > 0 {
+                stat.f_frsize
+            } else {
+                stat.f_bsize
+            };
+            let free = (bs as u64).saturating_mul(stat.f_bavail as u64);
             Ok(free)
         }
         #[cfg(not(unix))]

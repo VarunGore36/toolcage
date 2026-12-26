@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   RUST_VERSION: stable
   CARGO_TERM_COLOR: always
@@ -31,7 +34,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
     name: test
@@ -40,6 +43,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
+      - run: cargo test --workspace --all-features
 
   bench:
     name: benchmarks
@@ -65,14 +69,14 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-tarpaulin@0.19.0
-      # Run coverage over the workspace except fuzz (separate workspace) and
-      # backend-ns (fork-heavy exec tests segfault under instrumentation).
-      - run: cargo tarpaulin --out Html --output-dir target/tarpaulin --workspace --exclude toolcage-fuzz --exclude toolcage-backend-ns
+      # Run coverage over the workspace except backend-ns (fork-heavy exec tests
+      # segfault under instrumentation; fuzz/ is a separate workspace).
+      - run: cargo tarpaulin --out Html --output-dir target/tarpaulin --workspace --exclude toolcage-backend-ns
       - uses: actions/upload-artifact@v7
         with:
           name: coverage-html
-          path: target/tarpaulin/html
-          retention: 1w
+          path: target/tarpaulin
+          retention-days: 7
 
   cargo-audit:
     name: cargo-audit (RustSec advisories)
@@ -83,8 +87,8 @@ jobs:
         with:
           tool: cargo-audit@0.23.0
       # Fails on known VULNERABILITIES in the lockfile. Warnings
-      # (unmaintained/unsound without a fix) are triaged in audit.toml with a
-      # reason and a review date — the file is the ignore list of record.
+      # (unmaintained/unsound without a fix) are triaged in .cargo/audit.toml
+      # with a reason and a review date — the file is the ignore list of record.
       # fuzz/ is a separate workspace with its own lockfile: scan both.
       - run: cargo audit
       - run: cargo audit --file fuzz/Cargo.lock
@@ -98,7 +102,7 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
       # Four checks in one: licenses (permissive-only allow list), advisories
-      # (mirrors audit.toml), bans (duplicate versions warn), sources
+      # (mirrors .cargo/audit.toml), bans (duplicate versions warn), sources
       # (crates.io only). deny.toml is the exception list of record.
       # fuzz/ is a separate workspace: scanned with the same policy (its
       # libfuzzer runtime adds the NCSA allowance).
@@ -138,7 +142,7 @@ jobs:
       # fuzz/ is a separate workspace: the root fmt/build never sees it, so
       # the nightly fuzz targets could rot silently without these.
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
-      - run: cargo check --manifest-path fuzz/Cargo.toml
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins --all-features
 
   tier1-gvisor:
     name: Tier 1 (gVisor runsc)
@@ -150,6 +154,8 @@ jobs:
         run: |
           set -e
           curl -fsSL https://storage.googleapis.com/gvisor/releases/release/20250224.0/x86_64/runsc -o /tmp/runsc
+          curl -fsSL https://storage.googleapis.com/gvisor/releases/release/20250224.0/x86_64/runsc.sha512 -o /tmp/runsc.sha512
+          (cd /tmp && sha512sum -c runsc.sha512)
           chmod a+x /tmp/runsc
           sudo mv /tmp/runsc /usr/local/bin/runsc
           runsc --version
@@ -169,8 +175,11 @@ jobs:
           set -e
           FC_VER="v1.10.1"
           ARCH="x86_64"
-          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VER}/firecracker-${FC_VER}-${ARCH}.tgz" -o /tmp/fc.tgz
-          tar -xzf /tmp/fc.tgz -C /tmp
+          TGZ="firecracker-${FC_VER}-${ARCH}.tgz"
+          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VER}/${TGZ}" -o "/tmp/${TGZ}"
+          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VER}/${TGZ}.sha256.txt" -o "/tmp/${TGZ}.sha256.txt"
+          (cd /tmp && sha256sum -c "${TGZ}.sha256.txt")
+          tar -xzf "/tmp/${TGZ}" -C /tmp
           sudo mv "/tmp/release-${FC_VER}-${ARCH}/firecracker-${FC_VER}-${ARCH}" /usr/local/bin/firecracker
           sudo mv "/tmp/release-${FC_VER}-${ARCH}/jailer-${FC_VER}-${ARCH}" /usr/local/bin/jailer
           sudo chmod a+x /usr/local/bin/firecracker /usr/local/bin/jailer
@@ -200,8 +209,9 @@ jobs:
               | sort -V | tail -1) || true
             if [ -n "$ROOTFS_KEY" ] && command -v unsquashfs >/dev/null 2>&1 && command -v mkfs.ext4 >/dev/null 2>&1; then
               curl -fsSL --max-time 120 "$S3/$ROOTFS_KEY" -o /tmp/rootfs.squashfs || true
-              unsquashfs -o /tmp/sqfs /tmp/rootfs.squashfs 2>/dev/null || true
-              sudo mkfs.ext4 -d /tmp/sqfs/squashfs-root -F /var/lib/toolcage/rootfs.ext4 2>/dev/null || true
+              rm -rf /tmp/sqfs
+              unsquashfs -d /tmp/sqfs /tmp/rootfs.squashfs 2>/dev/null || true
+              sudo mkfs.ext4 -d /tmp/sqfs -F /var/lib/toolcage/rootfs.ext4 2>/dev/null || true
             fi
           fi
           ls -lh /var/lib/toolcage/vmlinux /var/lib/toolcage/rootfs.ext4 2>/dev/null \

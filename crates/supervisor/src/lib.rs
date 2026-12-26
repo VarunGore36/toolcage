@@ -293,6 +293,34 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Reload the approval queue from disk when configured and present on disk.
+    /// Treats `NotFound` as a fresh/in-memory queue, while failing closed on
+    /// permission, I/O, or parse errors.
+    fn reload_approval_queue_if_present(&mut self) -> anyhow::Result<()> {
+        if let Some(path) = &self.approval_queue_path {
+            match std::fs::metadata(path) {
+                Ok(_) => {
+                    self.approval_queue = Queue::load(path)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Poll the hot-reload policy watcher and propagate reload failures
+    /// fail-closed while preserving the watcher (and its sticky dirty flag).
+    #[cfg(feature = "hot-reload")]
+    fn poll_policy_reload(&mut self) -> anyhow::Result<()> {
+        if let Some(mut watcher) = self.policy_watcher.take() {
+            let result = watcher.check_and_reload(self);
+            self.policy_watcher = Some(watcher);
+            result?;
+        }
+        Ok(())
+    }
+
     /// Sweep expired approval requests (timeout = deny).
     /// Returns the IDs of requests that were timed out.
     pub fn sweep_approval_queue(&mut self, timeout_secs: u64) -> Vec<String> {
@@ -350,8 +378,10 @@ impl Supervisor {
         }
     }
 
-    /// Start a background task that watches the policy file for changes and reloads it.
-    /// Returns a handle that can be used to stop the watcher.
+    /// Start a background task that watches the policy file's parent directory
+    /// for changes to the target policy file and marks it dirty for reload.
+    /// Watching the parent directory catches atomic rename replacements on
+    /// Linux inotify.
     #[cfg(feature = "hot-reload")]
     pub fn start_policy_watcher(&self) -> anyhow::Result<PolicyWatcher> {
         use notify::{EventKind, RecommendedWatcher, Watcher};
@@ -362,39 +392,248 @@ impl Supervisor {
             .policy_path
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no policy path configured"))?;
+        let target_name = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("policy path has no file name: {}", path.display()))?
+            .to_os_string();
+        let watch_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
 
         let (tx, rx) = channel();
         let mut watcher = RecommendedWatcher::new(
-            move |res: Result<notify::Event, notify::Error>| {
-                if let Ok(event) = res {
-                    if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+            move |res: Result<notify::Event, notify::Error>| match res {
+                Ok(event) => {
+                    let relevant_kind = matches!(
+                        event.kind,
+                        EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                    );
+                    let matches_target = event
+                        .paths
+                        .iter()
+                        .any(|p| p.file_name() == Some(target_name.as_os_str()));
+                    if relevant_kind && matches_target {
                         let _ = tx.send(());
                     }
+                }
+                Err(_) => {
+                    let _ = tx.send(());
                 }
             },
             notify::Config::default().with_poll_interval(Duration::from_secs(1)),
         )?;
 
-        watcher.watch(&path, notify::RecursiveMode::NonRecursive)?;
+        watcher.watch(&watch_dir, notify::RecursiveMode::NonRecursive)?;
 
-        Ok(PolicyWatcher { watcher, rx })
+        Ok(PolicyWatcher {
+            watcher,
+            rx,
+            dirty: false,
+        })
     }
 
     pub fn check(&self, req: &Request) -> Decision {
         #[cfg(feature = "cedar")]
         {
             if let Some(cedar_engine) = &self.cedar_engine {
-                if let Ok(cedar_decision) = cedar_engine.authorize(req) {
-                    // If Cedar explicitly denies, deny
-                    if !cedar_decision.allow {
-                        return cedar_decision;
+                match cedar_engine.authorize(req) {
+                    Ok(cedar_decision) => {
+                        // If Cedar explicitly denies, deny.
+                        if !cedar_decision.allow {
+                            return cedar_decision;
+                        }
+                        // If Cedar allows, still check the base policy
+                        // (defense in depth: both must allow).
                     }
-                    // If Cedar allows, still check the base policy
-                    // (defense in depth: both must allow)
+                    Err(e) => {
+                        return Decision {
+                            allow: false,
+                            rule_ids: vec!["cedar:error".into()],
+                            reason: format!("cedar authorization error (fail-closed): {e}"),
+                        };
+                    }
                 }
             }
         }
         toolcage_policy::decide(&self.policy, req)
+    }
+
+    /// Check filesystem policy, capability token + revocation, Cedar engine,
+    /// approval gate, and panic-freeze taint before granting a filesystem
+    /// operation. Audits every denial, approval pause, and allow intent.
+    pub fn check_fs(
+        &mut self,
+        action: &str,
+        path: &str,
+        token: Option<&toolcage_capability::Token>,
+        revocation: &toolcage_capability::RevocationList,
+        approved: bool,
+    ) -> anyhow::Result<Vec<String>> {
+        #[cfg(feature = "hot-reload")]
+        self.poll_policy_reload()?;
+
+        let mut w = Writer::open(&self.audit_path)?;
+        let req_hash = hash_argv(&[action.to_string(), path.to_string()]);
+        let token_rev_id = token.map(|t| t.rev_id.clone()).unwrap_or_default();
+
+        // Dual-auth capability gate (same rule as fetch_via_proxy).
+        let deny_rule: Option<&str> = match token {
+            None => {
+                if self.cap_key.is_some() {
+                    Some("token:missing")
+                } else {
+                    None
+                }
+            }
+            Some(t) => {
+                let authorized = self
+                    .cap_key
+                    .as_ref()
+                    .map(|k| t.verify_tag(k) && t.allows(k, Some(path), None, None, None))
+                    .unwrap_or(false);
+                if !authorized || revocation.is_revoked(t) {
+                    Some("token:deny")
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(rule) = deny_rule {
+            w.append(Event {
+                seq: 0,
+                ts_wall: now_wall(),
+                session: self.session.clone(),
+                actor: "agent".into(),
+                action: action.to_string(),
+                request_hash: req_hash,
+                decision: "deny".into(),
+                rule_ids: vec![rule.into()],
+                token_rev_id,
+                result: "token-denied".into(),
+                bytes: 0,
+                claimed_by: "host".into(),
+                prev_hash: String::default(),
+                hash: String::default(),
+            })?;
+            anyhow::bail!("denied [{rule}]");
+        }
+
+        if !path.starts_with('/') || path.contains('\0') {
+            let rule_ids = vec!["fs:invalid-path".to_string()];
+            w.append(Event {
+                seq: 0,
+                ts_wall: now_wall(),
+                session: self.session.clone(),
+                actor: "agent".into(),
+                action: action.to_string(),
+                request_hash: req_hash,
+                decision: "deny".into(),
+                rule_ids: rule_ids.clone(),
+                token_rev_id,
+                result: "invalid-fs-path".into(),
+                bytes: 0,
+                claimed_by: "host".into(),
+                prev_hash: String::default(),
+                hash: String::default(),
+            })?;
+            anyhow::bail!("denied {rule_ids:?}");
+        }
+
+        let req = Request {
+            action: action.to_string(),
+            host: None,
+            method: None,
+            path: None,
+            fs_path: Some(path.to_string()),
+            argv: None,
+        };
+        let d = self.check(&req);
+        if !d.allow {
+            w.append(Event {
+                seq: 0,
+                ts_wall: now_wall(),
+                session: self.session.clone(),
+                actor: "agent".into(),
+                action: action.to_string(),
+                request_hash: req_hash,
+                decision: "deny".into(),
+                rule_ids: d.rule_ids.clone(),
+                token_rev_id,
+                result: "fs-denied".into(),
+                bytes: 0,
+                claimed_by: "host".into(),
+                prev_hash: String::default(),
+                hash: String::default(),
+            })?;
+            anyhow::bail!("denied {:?}", d.rule_ids);
+        }
+
+        if self.policy.needs_approval(action, None, None) && !approved {
+            self.reload_approval_queue_if_present()?;
+            let approval_id = self.approval_queue.find_or_request(action, None, None);
+            if let Some(approved_result) = self.approval_queue.resolve(&approval_id) {
+                if !approved_result {
+                    let rule_ids = vec!["approval:denied".to_string()];
+                    w.append(Event {
+                        seq: 0,
+                        ts_wall: now_wall(),
+                        session: self.session.clone(),
+                        actor: "supervisor".into(),
+                        action: action.to_string(),
+                        request_hash: req_hash,
+                        decision: "deny".into(),
+                        rule_ids: rule_ids.clone(),
+                        token_rev_id,
+                        result: "approval-denied".into(),
+                        bytes: 0,
+                        claimed_by: "host".into(),
+                        prev_hash: String::default(),
+                        hash: String::default(),
+                    })?;
+                    anyhow::bail!("denied {rule_ids:?}");
+                }
+            } else {
+                if let Some(qpath) = &self.approval_queue_path {
+                    self.approval_queue.save(qpath)?;
+                }
+                w.append(Event {
+                    seq: 0,
+                    ts_wall: now_wall(),
+                    session: self.session.clone(),
+                    actor: "agent".into(),
+                    action: action.to_string(),
+                    request_hash: req_hash,
+                    decision: "need_approval".into(),
+                    rule_ids: vec!["approval:required".into()],
+                    token_rev_id,
+                    result: "paused-for-approval".into(),
+                    bytes: 0,
+                    claimed_by: "host".into(),
+                    prev_hash: String::default(),
+                    hash: String::default(),
+                })?;
+                anyhow::bail!("paused: approval required [\"approval:required\"]");
+            }
+        }
+
+        w.append(Event {
+            seq: 0,
+            ts_wall: now_wall(),
+            session: self.session.clone(),
+            actor: "agent".into(),
+            action: action.to_string(),
+            request_hash: req_hash,
+            decision: "allow".into(),
+            rule_ids: d.rule_ids.clone(),
+            token_rev_id,
+            result: "intent".into(),
+            bytes: 0,
+            claimed_by: "host".into(),
+            prev_hash: String::default(),
+            hash: String::default(),
+        })?;
+        Ok(d.rule_ids)
     }
 
     /// Egress byte bound for one destination bucket: the policy limit,
@@ -420,7 +659,17 @@ impl Supervisor {
     /// Run argv array (no shell). Logs intent before spawn (I4) and outcome after.
     /// Streaming 1 MiB cap per stream + 30 s wall-clock kill (whole child).
     pub fn exec(&mut self, argv: &[String]) -> anyhow::Result<ExecOutcome> {
-        self.exec_limits(argv, 30, 1024 * 1024)
+        self.exec_limits_inner(argv, 30, 1024 * 1024, false)
+    }
+
+    /// Run argv array with an explicit out-of-band approval flag.
+    /// Streaming 1 MiB cap per stream + 30 s wall-clock kill (whole child).
+    pub fn exec_approved(
+        &mut self,
+        argv: &[String],
+        approved: bool,
+    ) -> anyhow::Result<ExecOutcome> {
+        self.exec_limits_inner(argv, 30, 1024 * 1024, approved)
     }
 
     /// Bounded exec: timeout_secs wall clock, cap_bytes per stream.
@@ -431,17 +680,19 @@ impl Supervisor {
         timeout_secs: u64,
         cap: usize,
     ) -> anyhow::Result<ExecOutcome> {
-        // Check for policy reload if hot-reload is enabled
+        self.exec_limits_inner(argv, timeout_secs, cap, false)
+    }
+
+    fn exec_limits_inner(
+        &mut self,
+        argv: &[String],
+        timeout_secs: u64,
+        cap: usize,
+        approved: bool,
+    ) -> anyhow::Result<ExecOutcome> {
+        // Check for policy reload if hot-reload is enabled (fail-closed on error).
         #[cfg(feature = "hot-reload")]
-        if self.policy_watcher.is_some() {
-            let reloaded = {
-                let mut watcher = self.policy_watcher.take().unwrap();
-                let result = watcher.check_and_reload(self);
-                self.policy_watcher = Some(watcher);
-                result
-            };
-            let _ = reloaded;
-        }
+        self.poll_policy_reload()?;
 
         anyhow::ensure!(!argv.is_empty(), "empty argv");
         let req = Request {
@@ -455,24 +706,23 @@ impl Supervisor {
         let d = self.check(&req);
         let mut w = Writer::open(&self.audit_path)?;
         let argv_hash = hash_argv(argv);
-        // Write-ahead intent: store argv hash, never raw argv (secrets stay out of log).
-        w.append(Event {
-            seq: 0,
-            ts_wall: now_wall(),
-            session: self.session.clone(),
-            actor: "agent".into(),
-            action: "proc.exec".into(),
-            request_hash: argv_hash.clone(),
-            decision: if d.allow { "allow" } else { "deny" }.into(),
-            rule_ids: d.rule_ids.clone(),
-            token_rev_id: self.token_rev_id.clone(),
-            result: "intent".into(),
-            bytes: 0,
-            claimed_by: "host".into(),
-            prev_hash: String::default(),
-            hash: String::default(),
-        })?;
         if !d.allow {
+            w.append(Event {
+                seq: 0,
+                ts_wall: now_wall(),
+                session: self.session.clone(),
+                actor: "agent".into(),
+                action: "proc.exec".into(),
+                request_hash: argv_hash,
+                decision: "deny".into(),
+                rule_ids: d.rule_ids.clone(),
+                token_rev_id: self.token_rev_id.clone(),
+                result: "intent".into(),
+                bytes: 0,
+                claimed_by: "host".into(),
+                prev_hash: String::default(),
+                hash: String::default(),
+            })?;
             return Ok(ExecOutcome {
                 allowed: false,
                 rule_ids: d.rule_ids,
@@ -481,10 +731,13 @@ impl Supervisor {
                 stderr: vec![],
             });
         }
-        // Approval gate for proc.exec (if policy requires it)
+        // Approval gate for proc.exec BEFORE writing an "allow" + "intent"
+        // event so a paused or denied approval never leaves an unclosed allow
+        // intent in the audit log.
         let needs_exec_approval = self.policy.needs_approval("proc.exec", None, None);
-        if needs_exec_approval {
-            let approval_id = self.approval_queue.request("proc.exec", None, None);
+        if needs_exec_approval && !approved {
+            self.reload_approval_queue_if_present()?;
+            let approval_id = self.approval_queue.find_or_request("proc.exec", None, None);
 
             if let Some(approved_result) = self.approval_queue.resolve(&approval_id) {
                 if !approved_result {
@@ -495,7 +748,7 @@ impl Supervisor {
                         session: self.session.clone(),
                         actor: "supervisor".into(),
                         action: "proc.exec".into(),
-                        request_hash: argv_hash.clone(),
+                        request_hash: argv_hash,
                         decision: "deny".into(),
                         rule_ids: vec!["approval:denied".into()],
                         token_rev_id: self.token_rev_id.clone(),
@@ -515,14 +768,17 @@ impl Supervisor {
                 }
                 // Previously approved - proceed
             } else {
-                // Still waiting for approval
+                // Persist pending approval fail-closed before recording pause.
+                if let Some(path) = &self.approval_queue_path {
+                    self.approval_queue.save(path)?;
+                }
                 w.append(Event {
                     seq: 0,
                     ts_wall: now_wall(),
                     session: self.session.clone(),
                     actor: "agent".into(),
                     action: "proc.exec".into(),
-                    request_hash: argv_hash.clone(),
+                    request_hash: argv_hash,
                     decision: "need_approval".into(),
                     rule_ids: vec!["approval:required".into()],
                     token_rev_id: self.token_rev_id.clone(),
@@ -532,10 +788,6 @@ impl Supervisor {
                     prev_hash: String::default(),
                     hash: String::default(),
                 })?;
-                // Save the queue
-                if let Some(path) = &self.approval_queue_path {
-                    let _ = self.approval_queue.save(path);
-                }
                 return Ok(ExecOutcome {
                     allowed: false,
                     rule_ids: vec!["approval:required".into()],
@@ -545,6 +797,23 @@ impl Supervisor {
                 });
             }
         }
+        // Write-ahead intent: store argv hash, never raw argv (secrets stay out of log).
+        w.append(Event {
+            seq: 0,
+            ts_wall: now_wall(),
+            session: self.session.clone(),
+            actor: "agent".into(),
+            action: "proc.exec".into(),
+            request_hash: argv_hash.clone(),
+            decision: "allow".into(),
+            rule_ids: d.rule_ids.clone(),
+            token_rev_id: self.token_rev_id.clone(),
+            result: "intent".into(),
+            bytes: 0,
+            claimed_by: "host".into(),
+            prev_hash: String::default(),
+            hash: String::default(),
+        })?;
         // Isolation is mandatory (I1/I6): every tier runs through the wired
         // backend — Tier 0 = namespaces + Landlock + seccomp, Tier 1 = runsc
         // (gVisor), Tier 2 = Firecracker. No tier is special-cased here: Tier 2
@@ -654,7 +923,7 @@ impl Supervisor {
         use std::process::Stdio;
         use std::sync::mpsc::channel;
         use std::time::Duration;
-        let mut child = Command::new(&argv[0])
+        let mut child = match Command::new(&argv[0])
             .args(&argv[1..])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -663,7 +932,29 @@ impl Supervisor {
             // Its own process group: the timeout kill below must reach
             // everything the workload forks, not just the direct child.
             .process_group(0)
-            .spawn()?;
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                w.append(Event {
+                    seq: 0,
+                    ts_wall: now_wall(),
+                    session: self.session.clone(),
+                    actor: "supervisor".into(),
+                    action: "proc.exec".into(),
+                    request_hash: argv_hash,
+                    decision: "deny".into(),
+                    rule_ids: rule_ids.clone(),
+                    token_rev_id: self.token_rev_id.clone(),
+                    result: format!("spawn-error: {e}"),
+                    bytes: 0,
+                    claimed_by: "host".into(),
+                    prev_hash: String::default(),
+                    hash: String::default(),
+                })?;
+                return Err(e.into());
+            }
+        };
         let child_pgid = child.id() as i32;
         let (tx_out, rx_out) = channel();
         let (tx_err, rx_err) = channel();
@@ -714,8 +1005,25 @@ impl Supervisor {
                     Err(e) => {
                         // Fail closed: a wait error must not return with the
                         // workload (and its process group) still running and
-                        // nobody supervising it. `?` used to unwind here.
+                        // nobody supervising it, and must close the open intent
+                        // record so I4 pairing holds.
                         kill_process_group(&mut child);
+                        w.append(Event {
+                            seq: 0,
+                            ts_wall: now_wall(),
+                            session: self.session.clone(),
+                            actor: "supervisor".into(),
+                            action: "proc.exec".into(),
+                            request_hash: argv_hash.clone(),
+                            decision: "deny".into(),
+                            rule_ids: rule_ids.clone(),
+                            token_rev_id: self.token_rev_id.clone(),
+                            result: format!("wait-error: {e}"),
+                            bytes: 0,
+                            claimed_by: "host".into(),
+                            prev_hash: String::default(),
+                            hash: String::default(),
+                        })?;
                         return Err(e.into());
                     }
                 }
@@ -791,36 +1099,52 @@ impl Supervisor {
         revocation: &toolcage_capability::RevocationList,
         approved: bool,
     ) -> anyhow::Result<FetchOutcome> {
-        // Check for policy reload if hot-reload is enabled
+        // Check for policy reload if hot-reload is enabled (fail-closed on error).
         #[cfg(feature = "hot-reload")]
-        if self.policy_watcher.is_some() {
-            let reloaded = {
-                let mut watcher = self.policy_watcher.take().unwrap();
-                let result = watcher.check_and_reload(self);
-                self.policy_watcher = Some(watcher);
-                result
-            };
-            let _ = reloaded;
-        }
+        self.poll_policy_reload()?;
 
-        let pd = toolcage_proxy::decide(&self.policy, alias_or_host, method, path);
+        #[cfg_attr(not(feature = "cedar"), allow(unused_mut))]
+        let mut pd = toolcage_proxy::decide(&self.policy, alias_or_host, method, path);
         // Destination identity (not spelling) for everything below: policy
         // already resolved the guest's alias to the operator's name, and the
         // approval gate, the credential binding and the egress budgets must
-        // all key on the same thing. Otherwise `github.internal` passes policy
-        // as `github` while slipping past a gate or budget written for `github`.
+        // all key on canonical identities.
         let dest = toolcage_proxy::policy_host(&self.policy, alias_or_host);
+        let budget_dest = toolcage_proxy::budget_key(alias_or_host);
+        #[cfg(feature = "cedar")]
+        if pd.allow && self.cedar_engine.is_some() {
+            let cedar_req = Request {
+                action: "http.request".into(),
+                host: Some(dest.clone()),
+                method: Some(method.to_string()),
+                path: Some(path.to_string()),
+                fs_path: None,
+                argv: None,
+            };
+            let cd = self.check(&cedar_req);
+            if !cd.allow {
+                pd.allow = false;
+                pd.rule_ids = cd.rule_ids;
+                pd.reason = cd.reason;
+                pd.upstream = None;
+            }
+        }
         let dest_names = toolcage_proxy::destination_names(&self.policy, alias_or_host);
         // Credential bound to this destination, computed up front so the token
         // gate can enforce the `cred_use` axis at the point it matters: the
         // broker attaches this credential upstream, so the token must be
         // allowed to use it. Passing `None` here (the old code) skipped the
         // axis entirely, making `cred_use` attenuation advisory.
-        let bound_cred = self.policy.credentials.iter().find(|c| {
-            dest_names
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&c.use_with))
-        });
+        let bound_cred = self
+            .policy
+            .credentials
+            .iter()
+            .find(|c| {
+                dest_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&c.use_with))
+            })
+            .cloned();
         let mut w = Writer::open(&self.audit_path)?;
         // Token check (I3): valid keyed tag, narrow rights, unexpired, not
         // revoked. Fail closed: with no host key the tag cannot be verified,
@@ -857,7 +1181,7 @@ impl Supervisor {
                                     None,
                                     Some(n),
                                     Some(method),
-                                    bound_cred.map(|c| c.name.as_str()),
+                                    bound_cred.as_ref().map(|c| c.name.as_str()),
                                 )
                             })
                     })
@@ -903,25 +1227,16 @@ impl Supervisor {
         // backstop for callers that cannot attribute a request — there,
         // "unknown" pauses rather than proceeds (see the approval/policy
         // gate matrices).
-        // Approval gate: pause for out-of-band decision, timeout = deny.
-        // Matched over every spelling of the destination, so a request for
-        // `github.internal` cannot dodge a gate written as `hosts: [github]`
-        // (and vice versa) — policy already treats the two as one destination.
-        //
-        // The gate is consulted with KNOWN method/host (Some/Some, checked
-        // above); the UNKNOWN-fires polarity of needs_approval is the
-        // backstop for callers that cannot attribute a request — there,
-        // "unknown" pauses rather than proceeds (see the approval/policy
-        // gate matrices).
         let needs_ok = dest_names.iter().any(|n| {
             self.policy
                 .needs_approval("http.request", Some(method), Some(n))
         });
         if pd.allow && needs_ok && !approved {
-            // Create or retrieve approval request
+            self.reload_approval_queue_if_present()?;
+            // Create or retrieve existing pending approval request.
             let approval_id =
                 self.approval_queue
-                    .request("http.request", Some(alias_or_host), Some(method));
+                    .find_or_request("http.request", Some(&dest), Some(method));
 
             // Check if already decided
             if let Some(approved_result) = self.approval_queue.resolve(&approval_id) {
@@ -952,7 +1267,10 @@ impl Supervisor {
                 }
                 // Previously approved - proceed
             } else {
-                // Still waiting for approval
+                // Persist pending approval fail-closed before recording pause.
+                if let Some(path) = &self.approval_queue_path {
+                    self.approval_queue.save(path)?;
+                }
                 w.append(Event {
                     seq: 0,
                     ts_wall: now_wall(),
@@ -969,10 +1287,6 @@ impl Supervisor {
                     prev_hash: String::default(),
                     hash: String::default(),
                 })?;
-                // Save the queue
-                if let Some(path) = &self.approval_queue_path {
-                    let _ = self.approval_queue.save(path);
-                }
                 return Ok(FetchOutcome {
                     allowed: false,
                     need_approval: true,
@@ -1017,7 +1331,7 @@ impl Supervisor {
         let upstream = pd.upstream.clone().unwrap_or_default();
         // Build auth header from broker-injected credential (never goes to guest).
         let mut headers: Vec<(String, String)> = Vec::new();
-        if let Some(c) = bound_cred {
+        if let Some(ref c) = bound_cred {
             if let Some(secret) = broker.inject(&c.name, &c.use_with, method, path) {
                 headers.push(("Authorization".to_string(), format!("Bearer {secret}")));
             }
@@ -1034,10 +1348,9 @@ impl Supervisor {
             self.policy.limits.egress_requests
         };
         let req_est = request_size_estimate(method, path, &headers);
-        // Budgets are keyed on the canonical destination so every spelling of
-        // one upstream draws from one bucket (alias variants must not multiply
-        // the damage bound).
-        match budgets.check(&dest, req_est, max_bytes, max_req) {
+        // Budgets are keyed on the canonical upstream host (PRX-03) so every
+        // spelling of one upstream draws from one bucket.
+        match budgets.check(&budget_dest, req_est, max_bytes, max_req) {
             Ok(true) => {}
             Ok(false) | Err(_) => {
                 w.append(Event {
@@ -1069,7 +1382,7 @@ impl Supervisor {
         // bound must bite during the transfer, not be charged after it (the
         // old flow buffered the whole response and only then discovered it was
         // over budget).
-        let resp_cap = max_bytes.saturating_sub(budgets.used_bytes(&dest));
+        let resp_cap = max_bytes.saturating_sub(budgets.used_bytes(&budget_dest));
         let resp = match proxy.fetch(&upstream, method, path, &headers, resp_cap) {
             Ok(r) => r,
             Err(toolcage_proxy::ProxyError::Budget(e)) => {
@@ -1086,7 +1399,7 @@ impl Supervisor {
                     rule_ids: vec!["budget:exceeded".into()],
                     token_rev_id: token.map(|t| t.rev_id.clone()).unwrap_or_default(),
                     result: format!("over-egress-budget(response): {e}"),
-                    bytes: budgets.used_bytes(&dest),
+                    bytes: budgets.used_bytes(&budget_dest),
                     claimed_by: "host".into(),
                     prev_hash: String::default(),
                     hash: String::default(),
@@ -1131,31 +1444,53 @@ impl Supervisor {
         // real volume. The pre-charged request estimate is not refunded, so
         // the total is a deliberate over-count (fail-closed).
         let max_bytes = self.egress_byte_cap(token);
-        if !budgets.charge_bytes(&dest, resp.body.len() as u64, max_bytes)? {
-            w.append(Event {
-                seq: 0,
-                ts_wall: now_wall(),
-                session: self.session.clone(),
-                actor: "proxy".into(),
-                action: format!("http.request {method} {alias_or_host}{path}"),
-                request_hash: "net".into(),
-                decision: "deny".into(),
-                rule_ids: vec!["budget:exceeded".into()],
-                token_rev_id: token.map(|t| t.rev_id.clone()).unwrap_or_default(),
-                result: "over-egress-budget(true-up)".into(),
-                // What was charged (resp.body), not the scrubbed view the guest
-                // sees — the audit must match the budget state.
-                bytes: resp.body.len() as u64,
-                claimed_by: "host".into(),
-                prev_hash: String::default(),
-                hash: String::default(),
-            })?;
-            return Ok(FetchOutcome {
-                allowed: false,
-                need_approval: false,
-                rule_ids: vec!["budget:exceeded".into()],
-                body: String::default(),
-            });
+        match budgets.charge_bytes(&budget_dest, resp.body.len() as u64, max_bytes) {
+            Ok(true) => {}
+            Ok(false) => {
+                w.append(Event {
+                    seq: 0,
+                    ts_wall: now_wall(),
+                    session: self.session.clone(),
+                    actor: "proxy".into(),
+                    action: format!("http.request {method} {alias_or_host}{path}"),
+                    request_hash: "net".into(),
+                    decision: "deny".into(),
+                    rule_ids: vec!["budget:exceeded".into()],
+                    token_rev_id: token.map(|t| t.rev_id.clone()).unwrap_or_default(),
+                    result: "over-egress-budget(true-up)".into(),
+                    // What was charged (resp.body), not the scrubbed view the guest
+                    // sees — the audit must match the budget state.
+                    bytes: resp.body.len() as u64,
+                    claimed_by: "host".into(),
+                    prev_hash: String::default(),
+                    hash: String::default(),
+                })?;
+                return Ok(FetchOutcome {
+                    allowed: false,
+                    need_approval: false,
+                    rule_ids: vec!["budget:exceeded".into()],
+                    body: String::default(),
+                });
+            }
+            Err(e) => {
+                w.append(Event {
+                    seq: 0,
+                    ts_wall: now_wall(),
+                    session: self.session.clone(),
+                    actor: "proxy".into(),
+                    action: format!("http.request {method} {alias_or_host}{path}"),
+                    request_hash: "net".into(),
+                    decision: "deny".into(),
+                    rule_ids: vec!["budget:persist-error".into()],
+                    token_rev_id: token.map(|t| t.rev_id.clone()).unwrap_or_default(),
+                    result: format!("budget-persist-error: {e:#}"),
+                    bytes: resp.body.len() as u64,
+                    claimed_by: "host".into(),
+                    prev_hash: String::default(),
+                    hash: String::default(),
+                })?;
+                return Err(e);
+            }
         }
         w.append(Event {
             seq: 0,
@@ -1241,24 +1576,42 @@ pub struct PolicyWatcher {
     #[allow(dead_code)]
     watcher: notify::RecommendedWatcher,
     rx: std::sync::mpsc::Receiver<()>,
+    dirty: bool,
 }
 
 #[cfg(feature = "hot-reload")]
 impl PolicyWatcher {
     /// Check if a policy reload is needed and perform it.
-    /// Returns true if the policy was reloaded.
+    /// Drains all queued notifications, keeps `dirty = true` on error so
+    /// subsequent calls keep failing closed until a valid policy is loaded,
+    /// and clears `dirty = false` only on `Ok(_)`.
     pub fn check_and_reload(&mut self, supervisor: &mut Supervisor) -> anyhow::Result<bool> {
-        if self.rx.try_recv().is_ok() {
-            supervisor.reload_policy()
-        } else {
-            Ok(false)
+        while self.rx.try_recv().is_ok() {
+            self.dirty = true;
         }
+        if !self.dirty {
+            return Ok(false);
+        }
+        let reloaded = supervisor.reload_policy()?;
+        self.dirty = false;
+        Ok(reloaded)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tc-sup-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn hash_argv_deterministic_and_disambiguates() {
@@ -1291,5 +1644,159 @@ mod tests {
             hash_argv(&[]),
             "empty argv must differ from no argv"
         );
+    }
+
+    #[test]
+    fn sup03_exec_approved_and_approval_queue_reload() {
+        let dir = temp_test_dir("sup03");
+        let audit_path = dir.join("audit.jsonl");
+        let queue_path = dir.join("approvals.json");
+
+        let mut sup = Supervisor::default();
+        sup.policy = Policy::default();
+        sup.audit_path = audit_path.clone();
+        sup.session = "sess-sup03".into();
+        sup.approval_queue_path = Some(queue_path.clone());
+
+        // Missing queue file is treated as fresh (Ok).
+        sup.reload_approval_queue_if_present().unwrap();
+
+        // Corrupt queue file fails closed.
+        std::fs::write(&queue_path, b"{not json").unwrap();
+        assert!(sup.reload_approval_queue_if_present().is_err());
+
+        // Valid queue file reloads persisted entries.
+        let _ = std::fs::remove_file(&queue_path);
+        let id = sup.approval_queue.find_or_request("proc.exec", None, None);
+        let id2 = sup.approval_queue.find_or_request("proc.exec", None, None);
+        assert_eq!(id, id2, "find_or_request must deduplicate pending requests");
+        sup.save_approval_queue().unwrap();
+        sup.approval_queue = Queue::default();
+        sup.reload_approval_queue_if_present().unwrap();
+        assert_eq!(sup.list_pending_approvals().len(), 1);
+
+        // Default-deny policy rejects exec_approved cleanly and audits deny.
+        let out = sup.exec_approved(&["/bin/true".into()], true).unwrap();
+        assert!(!out.allowed);
+        let log = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(log.contains("\"decision\":\"deny\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fs_enforces_path_validation_policy_and_taint() {
+        let dir = temp_test_dir("checkfs");
+        let audit_path = dir.join("audit.jsonl");
+        let rev = toolcage_capability::RevocationList::default();
+
+        let mut sup = Supervisor::default();
+        sup.policy =
+            toolcage_policy::load_yaml(include_str!("../../../schemas/policy-v0.yaml")).unwrap();
+        sup.audit_path = audit_path.clone();
+        sup.session = "sess-fs".into();
+
+        // Relative and NUL paths are rejected and audited.
+        let err = sup
+            .check_fs("fs.read", "relative/path", None, &rev, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("fs:invalid-path"), "{err}");
+
+        let err = sup
+            .check_fs("fs.read", "/tmp/bad\0path", None, &rev, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("fs:invalid-path"), "{err}");
+
+        // Policy-denied path is rejected and audited.
+        let err = sup
+            .check_fs("fs.read", "/etc/shadow", None, &rev, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("denied"), "{err}");
+
+        let log = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(log.contains("fs:invalid-path"));
+        assert!(log.contains("fs-denied"));
+
+        // Panic freeze taints the audit log; subsequent check_fs fails closed.
+        panic_freeze(&audit_path, "test-taint").unwrap();
+        assert!(sup
+            .check_fs("fs.read", "/etc/shadow", None, &rev, false)
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "hot-reload")]
+    #[test]
+    fn sup05_hot_reload_catches_atomic_rename_and_sticks_dirty_on_error() {
+        let dir = temp_test_dir("sup05");
+        let audit_path = dir.join("audit.jsonl");
+        let policy_path = dir.join("policy.yaml");
+        let valid_yaml = include_str!("../../../schemas/policy-v0.yaml");
+        std::fs::write(&policy_path, valid_yaml).unwrap();
+
+        let policy = toolcage_policy::load_yaml(valid_yaml).unwrap();
+        let mut sup = Supervisor::new(
+            policy,
+            audit_path,
+            "sess-sup05".into(),
+            Tier::Tier0,
+            None,
+            false,
+            None,
+            String::new(),
+            #[cfg(feature = "cedar")]
+            None,
+            Queue::default(),
+            None,
+            Some(policy_path.clone()),
+            true,
+        )
+        .unwrap();
+
+        // Atomically replace policy.yaml with broken YAML.
+        let bad_tmp = dir.join("policy.yaml.bad");
+        std::fs::write(&bad_tmp, ":::invalid: [yaml\n").unwrap();
+        std::fs::rename(&bad_tmp, &policy_path).unwrap();
+
+        // Wait until watcher detects the atomic replacement and fails closed.
+        let mut saw_err = false;
+        for _ in 0..80 {
+            if sup.exec(&["/bin/true".into()]).is_err() {
+                saw_err = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            saw_err,
+            "watcher must detect atomic rename and fail closed on invalid policy"
+        );
+
+        // Sticky dirty flag: a second call without touching the file STILL fails closed.
+        assert!(
+            sup.exec(&["/bin/true".into()]).is_err(),
+            "dirty flag must stay set until a valid policy reloads"
+        );
+
+        // Atomically replace with valid YAML again -> watcher recovers and clears dirty.
+        let good_tmp = dir.join("policy.yaml.good");
+        std::fs::write(&good_tmp, valid_yaml).unwrap();
+        std::fs::rename(&good_tmp, &policy_path).unwrap();
+
+        let mut recovered = false;
+        for _ in 0..80 {
+            if sup.exec(&["/bin/true".into()]).is_ok() {
+                recovered = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            recovered,
+            "watcher must recover after atomic rename to valid policy"
+        );
+
+        drop(sup);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,8 +28,8 @@ libc.workspace = true
 
 [features]
 default = []
-cedar = ["toolcage-policy/cedar", "toolcage-supervisor/cedar"]
-hot-reload = ["toolcage-supervisor/hot-reload"]
+cedar = ["toolcage-policy/cedar", "toolcage-supervisor/cedar", "toolcage-mcp/cedar"]
+hot-reload = ["toolcage-supervisor/hot-reload", "toolcage-mcp/hot-reload"]
 
 [dev-dependencies]
 tempfile = "3"

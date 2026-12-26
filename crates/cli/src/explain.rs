@@ -22,15 +22,15 @@ pub fn explain_denial(rule_id: &str) -> Vec<&'static str> {
             "blocked by policy: the guest may only run binaries as plain argv arrays.",
             "If you trust this binary, allowlist it in the policy:",
             "    exec:",
-            "      allow:",
-            "        - /usr/bin/python3",
+            "      allowlist:",
+            "        - python3",
         ],
         "deny:exec-not-allowlisted" => vec![
-            "the policy names the exact binaries that may run (`exec.allow`), and",
+            "the policy names the exact binaries that may run (`exec.allowlist`), and",
             "this one is not on the list. Add it if you trust it:",
             "    exec:",
-            "      allow:",
-            "        - <path-to-binary>",
+            "      allowlist:",
+            "        - <binary-name>",
         ],
         "deny:exec-untrusted-path" => vec![
             "an allowlisted binary name was resolved to a path the guest controls",
@@ -46,7 +46,12 @@ pub fn explain_denial(rule_id: &str) -> Vec<&'static str> {
             "      hosts:",
             "        - host: <hostname>",
             "          methods: [GET]        # narrow to what the agent needs",
-            "          paths: [\"/api/*\"]     # and constrain paths + byte budgets",
+            "          paths: [\"/api/**\"]    # and constrain paths + byte budgets",
+        ],
+        "net:deny-mode" => vec![
+            "the policy's network mode refuses network access (e.g. `net.mode: deny`",
+            "or an unrecognized mode). Set `net.mode: allowlist` and declare explicit",
+            "allowed hosts if the agent needs outbound HTTP.",
         ],
         "forbid:metadata" => vec![
             "cloud metadata endpoints (169.254.169.254 and friends) are forbidden",
@@ -68,6 +73,16 @@ pub fn explain_denial(rule_id: &str) -> Vec<&'static str> {
         "fs:deny-ro" => vec![
             "the mount is read-only; writes are refused. Change the mount's mode in",
             "the policy only if the agent genuinely needs write access there.",
+        ],
+        "fs:deny-invalid-path" => vec![
+            "the requested filesystem path failed validation (e.g. NUL byte, relative",
+            "traversal, or non-canonical form). Pass a clean absolute path inside a",
+            "mounted directory.",
+        ],
+        "cedar:error" => vec![
+            "the Cedar policy engine returned an evaluation error; toolcage fails",
+            "closed rather than allowing the action. Check the Cedar policy/entities",
+            "files and syntax.",
         ],
 
         // ---- supervisor / backend ----
@@ -158,11 +173,14 @@ mod tests {
             "deny:exec-no-argv",
             // policy net/fs
             "net:deny-default",
+            "net:deny-mode",
             "forbid:metadata",
             "deny:method-missing",
             "deny:request-target",
             "fs:deny-default",
             "fs:deny-ro",
+            "fs:deny-invalid-path",
+            "cedar:error",
             // supervisor/backend
             "isolation:unavailable",
             "isolation:downgrade-refused",

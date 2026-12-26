@@ -619,6 +619,16 @@ fn disk_full_during_audit_write_fails_closed() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
+    if std::fs::OpenOptions::new()
+        .append(true)
+        .open(&audit)
+        .is_ok()
+    {
+        // Running as root (CAP_DAC_OVERRIDE bypasses 0444): replace with a
+        // directory so opening the audit log fails with EISDIR.
+        std::fs::remove_file(&audit).unwrap();
+        std::fs::create_dir(&audit).unwrap();
+    }
 
     let mut s = toolcage_supervisor::Supervisor {
         policy: sample_policy(),
@@ -645,7 +655,7 @@ fn disk_full_during_audit_write_fails_closed() {
 
     // Restore permissions for cleanup
     #[cfg(unix)]
-    {
+    if audit.is_file() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o644)).unwrap();
     }

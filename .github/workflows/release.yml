@@ -5,10 +5,13 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
   # Security gate BEFORE any binary is built or published: a release must not
   # ship with a known vulnerability or an unlicensed dependency. Same policy
-  # as the CI/nightly jobs (audit.toml / deny.toml are the exception lists).
+  # as the CI/nightly jobs (.cargo/audit.toml / deny.toml are the exception lists).
   security-gate:
     runs-on: ubuntu-latest
     steps:
@@ -32,4 +35,4 @@ jobs:
         with:
           name: toolcage-cli
           path: target/release/toolcage-cli
-          retention: 30 days
+          retention-days: 30

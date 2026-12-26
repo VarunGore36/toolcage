@@ -6,6 +6,7 @@
 //!
 //! Exit nonzero on ANY failure (first break), prints ok count + head hash on
 //! success. Partial/corrupt tail (truncated write) fails closed as Err.
+use anyhow::Context;
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -53,7 +54,9 @@ fn main() -> anyhow::Result<()> {
     let a = Args::parse();
     match &a.pubkey {
         Some(pkf) => {
-            let pk = parse_hex32(&std::fs::read_to_string(pkf)?)?;
+            let pk_text = std::fs::read_to_string(pkf)
+                .with_context(|| format!("read pubkey {}", pkf.display()))?;
+            let pk = parse_hex32(&pk_text)?;
             let (n, head) = toolcage_audit::verify_with_pubkey(&a.log, Some(&pk))?;
             println!("ok: {n} events, head {head} (checkpoints verified)");
         }
@@ -140,5 +143,12 @@ mod tests {
             parse_hex32("  0000000000000000000000000000000000000000000000000000000000000000  ")
                 .unwrap();
         assert_eq!(key, [0u8; 32]);
+    }
+
+    #[test]
+    fn parse_hex32_rejects_multibyte_utf8_without_panicking() {
+        let emoji_64_bytes = "😀".repeat(16);
+        assert_eq!(emoji_64_bytes.len(), 64);
+        assert!(parse_hex32(&emoji_64_bytes).is_err());
     }
 }

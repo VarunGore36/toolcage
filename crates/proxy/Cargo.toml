@@ -10,3 +10,6 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 toolcage-policy = { path = "../policy" }
 native-tls = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

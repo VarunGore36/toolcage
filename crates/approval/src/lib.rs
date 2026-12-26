@@ -35,6 +35,9 @@
 //!   identity + audit actor before exposing beyond local operator CLI.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRule {
@@ -86,13 +89,13 @@ pub fn needs_approval(
         // flipped to pin the dodge. This restores 4cf7729's semantics and
         // re-aligns the assertions with their own messages.
         if !r.methods.is_empty() {
-            let m = method.unwrap_or("");
+            let m = method.unwrap_or("").trim();
             if !m.is_empty() && !r.methods.iter().any(|x| x.eq_ignore_ascii_case(m)) {
                 return false;
             }
         }
         if !r.hosts.is_empty() {
-            let h = host.unwrap_or("");
+            let h = host.unwrap_or("").trim();
             if !h.is_empty() && !r.hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
                 return false;
             }
@@ -108,10 +111,26 @@ pub struct Queue {
     counter: u64,
 }
 
+fn opt_eq_ignore_ascii_case(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl Queue {
     pub fn request(&mut self, action: &str, host: Option<&str>, method: Option<&str>) -> String {
-        self.counter += 1;
-        let id = format!("appr-{}", self.counter);
+        let id = loop {
+            self.counter = self
+                .counter
+                .checked_add(1)
+                .expect("approval id counter overflow");
+            let candidate = format!("appr-{}", self.counter);
+            if !self.pending.contains_key(&candidate) && !self.decided.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         let created_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -132,6 +151,42 @@ impl Queue {
         );
         id
     }
+
+    /// Find an existing pending entry matching `action` and case-insensitively
+    /// matching `host` and `method`. When multiple entries match, returns the
+    /// lexicographically smallest `id` for determinism.
+    pub fn find_pending(
+        &self,
+        action: &str,
+        host: Option<&str>,
+        method: Option<&str>,
+    ) -> Option<String> {
+        self.pending
+            .values()
+            .filter(|p| {
+                p.action == action
+                    && opt_eq_ignore_ascii_case(p.host.as_deref(), host)
+                    && opt_eq_ignore_ascii_case(p.method.as_deref(), method)
+            })
+            .map(|p| p.id.as_str())
+            .min()
+            .map(str::to_string)
+    }
+
+    /// Return the id of an existing matching pending approval, or create a new
+    /// pending approval request if none exists.
+    pub fn find_or_request(
+        &mut self,
+        action: &str,
+        host: Option<&str>,
+        method: Option<&str>,
+    ) -> String {
+        if let Some(id) = self.find_pending(action, host, method) {
+            return id;
+        }
+        self.request(action, host, method)
+    }
+
     pub fn decide(&mut self, id: &str, v: Verdict) -> bool {
         if let Some((k, _)) = self.pending.remove_entry(id) {
             self.decided.insert(k, v);
@@ -174,11 +229,11 @@ impl Queue {
         expired
     }
 
-    /// Save queue to a JSON file atomically with 0600 permissions.
+    /// Save queue to a JSON file atomically with 0600 permissions (on Unix).
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
         use std::fs::OpenOptions;
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::io::Write as _;
+
         #[derive(serde::Serialize)]
         struct SavedQueue {
             pending: HashMap<String, Pending>,
@@ -191,27 +246,62 @@ impl Queue {
             counter: self.counter,
         };
         let data = serde_json::to_vec_pretty(&saved)?;
-        let mut tmp = std::path::PathBuf::from(path);
-        tmp.set_extension("tmp");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&data)?;
-        f.flush()?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp, path)?;
+
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp = std::path::PathBuf::from(tmp);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+
+        let write_res = (|| -> anyhow::Result<()> {
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+
+        if let Some(parent) = path.parent() {
+            let dir_path = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = std::fs::File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
-    /// Load queue from a JSON file. Returns a new queue if file doesn't exist.
+    /// Load queue from a JSON file. Returns a new queue if the file does not
+    /// exist (`NotFound`); fails closed on permission errors or corrupt data.
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let data = std::fs::read(path)?;
+        let data = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
         #[derive(serde::Deserialize)]
         struct SavedQueue {
             pending: HashMap<String, Pending>,
@@ -219,10 +309,23 @@ impl Queue {
             counter: u64,
         }
         let saved: SavedQueue = serde_json::from_slice(&data)?;
+        for id in saved.pending.keys() {
+            anyhow::ensure!(
+                !saved.decided.contains_key(id),
+                "corrupt approval queue: id {id:?} is both pending and decided"
+            );
+        }
+        let max_seen = saved
+            .pending
+            .keys()
+            .chain(saved.decided.keys())
+            .filter_map(|id| id.strip_prefix("appr-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
         Ok(Self {
             pending: saved.pending,
             decided: saved.decided,
-            counter: saved.counter,
+            counter: saved.counter.max(max_seen),
         })
     }
 }
@@ -544,6 +647,152 @@ mod sweep_tests {
         assert_eq!(loaded.decided.len(), 2);
         assert_eq!(loaded.resolve(&a), Some(true));
         assert_eq!(loaded.resolve(&b), Some(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pol06_whitespace_method_and_host_fail_closed() {
+        let rules = vec![ApprovalRule {
+            action: "http.request".into(),
+            methods: vec!["POST".into()],
+            hosts: vec!["github".into()],
+        }];
+        assert!(needs_approval(
+            &rules,
+            "http.request",
+            Some("   "),
+            Some("github")
+        ));
+        assert!(needs_approval(
+            &rules,
+            "http.request",
+            Some("POST"),
+            Some(" \t\n ")
+        ));
+        assert!(needs_approval(
+            &rules,
+            "http.request",
+            Some(" post "),
+            Some(" GitHub ")
+        ));
+        assert!(!needs_approval(
+            &rules,
+            "http.request",
+            Some(" GET "),
+            Some(" github ")
+        ));
+    }
+
+    #[test]
+    fn app01_find_pending_find_or_request_and_collision_avoidance() {
+        let mut q = Queue::default();
+        assert_eq!(
+            q.find_pending("http.request", Some("github"), Some("POST")),
+            None
+        );
+
+        let id1 = q.find_or_request("http.request", Some("GitHub"), Some("post"));
+        assert_eq!(id1, "appr-1");
+
+        // Case-insensitive match returns the existing pending id without creating a duplicate.
+        let id2 = q.find_or_request("http.request", Some("github"), Some("POST"));
+        assert_eq!(id2, id1);
+        assert_eq!(q.list_pending().len(), 1);
+        assert_eq!(
+            q.find_pending("http.request", Some("GITHUB"), Some("Post")),
+            Some(id1.clone())
+        );
+
+        // Multiple matching pending entries resolve deterministically to smallest id.
+        let dup = q.request("http.request", Some("github"), Some("POST"));
+        assert_eq!(dup, "appr-2");
+        assert_eq!(
+            q.find_pending("http.request", Some("github"), Some("POST")),
+            Some("appr-1".to_string())
+        );
+
+        // Different method or host does not match.
+        assert_eq!(
+            q.find_pending("http.request", Some("github"), Some("GET")),
+            None
+        );
+        assert_eq!(q.find_pending("http.request", None, Some("POST")), None);
+
+        // Once decided, find_pending ignores it and find_or_request creates a new id.
+        assert!(q.decide(&id1, Verdict::Approve));
+        assert!(q.decide(&dup, Verdict::Deny));
+        assert_eq!(
+            q.find_pending("http.request", Some("github"), Some("POST")),
+            None
+        );
+        let id3 = q.find_or_request("http.request", Some("github"), Some("POST"));
+        assert_eq!(id3, "appr-3");
+
+        // Collision avoidance when counter lags behind existing pending/decided entries.
+        q.counter = 0;
+        let id4 = q.request("proc.exec", None, None);
+        assert_eq!(id4, "appr-4");
+    }
+
+    #[test]
+    fn app01_app02_load_disjoint_counter_floor_and_atomic_save() {
+        let dir =
+            std::env::temp_dir().join(format!("tc-approval-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file returns empty default queue.
+        let missing = dir.join("missing.json");
+        let empty = Queue::load(&missing).unwrap();
+        assert_eq!(empty.counter, 0);
+        assert!(empty.pending.is_empty());
+
+        // Overlapping pending and decided fails closed.
+        let overlap = dir.join("overlap.json");
+        std::fs::write(
+            &overlap,
+            r#"{
+                "pending": {
+                    "appr-1": { "id": "appr-1", "action": "http.request", "host": "github", "method": "POST", "created_at": 1 }
+                },
+                "decided": { "appr-1": "approve" },
+                "counter": 1
+            }"#,
+        )
+        .unwrap();
+        assert!(Queue::load(&overlap).is_err());
+
+        // Stale counter is lifted to max_seen from pending/decided.
+        let stale = dir.join("stale.json");
+        std::fs::write(
+            &stale,
+            r#"{
+                "pending": {},
+                "decided": { "appr-7": "deny" },
+                "counter": 2
+            }"#,
+        )
+        .unwrap();
+        let mut loaded = Queue::load(&stale).unwrap();
+        assert_eq!(loaded.counter, 7);
+        assert_eq!(loaded.request("proc.exec", None, None), "appr-8");
+
+        // Atomic save uses sibling .tmp.<pid>.<seq> without colliding with .tmp
+        // and leaves no temp files behind.
+        let path = dir.join("queue.json");
+        loaded.save(&path).unwrap();
+        loaded.save(&path).unwrap();
+        let reloaded = Queue::load(&path).unwrap();
+        assert_eq!(reloaded.counter, 8);
+        assert_eq!(reloaded.resolve("appr-7"), Some(false));
+        assert_eq!(
+            reloaded.find_pending("proc.exec", None, None),
+            Some("appr-8".into())
+        );
+
+        // Opening a directory as a file fails closed (not NotFound).
+        assert!(Queue::load(&dir).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

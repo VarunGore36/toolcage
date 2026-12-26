@@ -179,6 +179,61 @@ mod tests {
         assert_ne!(Tier::Tier1, Tier::Tier2);
         assert_ne!(Tier::Tier0, Tier::Tier2);
     }
+
+    struct DummyBackend(Tier);
+
+    impl Backend for DummyBackend {
+        fn tier(&self) -> Tier {
+            self.0
+        }
+        fn capabilities(&self) -> TierCaps {
+            TierCaps {
+                separate_kernel: false,
+                syscall_filter: false,
+                fs_mount_enforced: false,
+                net_vsock_only: false,
+                snapshot_pool: false,
+            }
+        }
+        fn create(&mut self, _spec: &SessionSpec) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn destroy(&mut self, _id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn honors_fails_closed_on_unknown_min_isolation() {
+        for tier in [Tier::Tier0, Tier::Tier1, Tier::Tier2] {
+            let b = DummyBackend(tier);
+            for unknown in ["tier3", "", "confidential"] {
+                assert!(
+                    !b.honors(unknown),
+                    "tier {tier:?} must reject unknown min_isolation {unknown:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn honors_enforces_tier_lattice() {
+        let t0 = DummyBackend(Tier::Tier0);
+        let t1 = DummyBackend(Tier::Tier1);
+        let t2 = DummyBackend(Tier::Tier2);
+
+        assert!(t0.honors("tier0"));
+        assert!(!t0.honors("tier1"));
+        assert!(!t0.honors("tier2"));
+
+        assert!(t1.honors("tier0"));
+        assert!(t1.honors("tier1"));
+        assert!(!t1.honors("tier2"));
+
+        assert!(t2.honors("tier0"));
+        assert!(t2.honors("tier1"));
+        assert!(t2.honors("tier2"));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -194,7 +249,9 @@ pub trait Backend {
     fn capabilities(&self) -> TierCaps;
     /// Returns true if this backend can honor the policy's min_isolation.
     fn honors(&self, min_isolation: &str) -> bool {
-        let need = Tier::parse(min_isolation).unwrap_or(Tier::Tier2);
+        let Ok(need) = Tier::parse(min_isolation) else {
+            return false;
+        };
         matches!(
             (need, self.tier()),
             (Tier::Tier0, _)

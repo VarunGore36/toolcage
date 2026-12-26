@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const MASTER_KEY_LEN: usize = 32; // bytes
 
@@ -121,7 +121,7 @@ pub struct MasterKey([u8; MASTER_KEY_LEN]);
 
 impl MasterKey {
     pub fn from_hex(hex: &str) -> anyhow::Result<Self> {
-        let bytes = hex_decode(hex)?;
+        let bytes = Zeroizing::new(hex_decode(hex)?);
         anyhow::ensure!(
             bytes.len() == MASTER_KEY_LEN,
             "master key must be 32 bytes (64 hex chars)"
@@ -193,7 +193,15 @@ impl Broker {
             let pt = cipher
                 .decrypt(&nonce, Payload { msg: ct, aad: &aad })
                 .map_err(|e| anyhow::anyhow!("decrypt: {e}"))?;
-            let value = String::from_utf8(pt).map_err(|e| anyhow::anyhow!("decrypt: {e}"))?;
+            let value = match String::from_utf8(pt) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let mut raw = e.into_bytes();
+                    raw.zeroize();
+                    return Err(anyhow::anyhow!("decrypt: {msg}"));
+                }
+            };
             creds.insert(
                 ec.name.clone(),
                 Credential {
@@ -242,37 +250,9 @@ impl Broker {
         }
         let data =
             serde_json::to_vec_pretty(&encrypted).map_err(|e| anyhow::anyhow!("encrypt: {e}"))?;
-        // Atomic write (BKR-2): the store is the secret store — a crash
-        // mid-write must never leave a torn/truncated file behind (load()
-        // would then refuse and the operator's credentials are gone until
-        // re-provisioned). Write to a 0600 temp sibling, fsync, rename over
-        // the destination — same shape as rotate() below.
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.write_all(&data).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.sync_all().map_err(|e| anyhow::anyhow!("fsync: {e}"))?;
-            // Belt and braces for a pre-existing tmp file whose mode was looser.
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-                .map_err(|e| anyhow::anyhow!("io: {e}"))?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut f = fs::File::create(&tmp).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.write_all(&data).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.sync_all().map_err(|e| anyhow::anyhow!("fsync: {e}"))?;
-        }
-        fs::rename(&tmp, path).map_err(|e| anyhow::anyhow!("io: {e}"))?;
+        // Atomic write (BKR-2 / BRK-02): unique sibling temp file opened with
+        // create_new + 0600, fsynced, renamed atomically, and parent dir fsynced.
+        write_atomic_secure(path, &data)?;
         Ok(())
     }
 
@@ -316,15 +296,17 @@ impl Broker {
             );
             // Every entry must actually decrypt under the current key: a
             // rotation that cannot read the store must not rewrite it.
-            let pt = old_cipher
-                .decrypt(&nonce, Payload { msg: ct, aad: &aad })
-                .map_err(|e| anyhow::anyhow!("decrypt: {e}"))?;
+            let pt = Zeroizing::new(
+                old_cipher
+                    .decrypt(&nonce, Payload { msg: ct, aad: &aad })
+                    .map_err(|e| anyhow::anyhow!("decrypt: {e}"))?,
+            );
             let nonce = Nonce::<XChaCha20Poly1305>::generate();
             let ct = new_cipher
                 .encrypt(
                     &nonce,
                     Payload {
-                        msg: pt.as_ref(),
+                        msg: pt.as_slice(),
                         aad: &aad,
                     },
                 )
@@ -336,36 +318,9 @@ impl Broker {
         }
         let data =
             serde_json::to_vec_pretty(&rotated).map_err(|e| anyhow::anyhow!("encrypt: {e}"))?;
-        // Atomic replace: a crash mid-rotation must not leave a torn store.
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        // Write the replacement 0600 from the first byte, fsync it, then
-        // rename: a chmod failure is an ERROR (the old `let _ =` left the
-        // store 0644 permanently after rename), and an un-fsynced rename can
-        // leave an empty store after a crash.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.write_all(&data).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.sync_all().map_err(|e| anyhow::anyhow!("fsync: {e}"))?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
-                .map_err(|e| anyhow::anyhow!("io: {e}"))?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut f = fs::File::create(&tmp).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.write_all(&data).map_err(|e| anyhow::anyhow!("io: {e}"))?;
-            f.sync_all().map_err(|e| anyhow::anyhow!("fsync: {e}"))?;
-        }
-        fs::rename(&tmp, path).map_err(|e| anyhow::anyhow!("io: {e}"))?;
+        // Atomic replace (BRK-02): unique 0600 create_new temp sibling, fsync,
+        // rename, and parent dir fsync.
+        write_atomic_secure(path, &data)?;
         self.master_key = Some(new_key);
         for c in self.creds.values_mut() {
             c.encrypted_value = None;
@@ -417,8 +372,14 @@ impl Broker {
         if !c.methods.is_empty() && !c.methods.iter().any(|m| m.eq_ignore_ascii_case(method)) {
             return None;
         }
-        if !c.paths.is_empty() && !c.paths.iter().any(|p| path_match_cred(p, path)) {
-            return None;
+        if !c.paths.is_empty() {
+            if !path_is_clean_cred(path) {
+                return None;
+            }
+            let path_only = path.split('?').next().unwrap_or(path);
+            if !c.paths.iter().any(|p| path_match_cred(p, path_only)) {
+                return None;
+            }
         }
         // Expiry check (fail-closed).
         if let Some(exp) = c.expires_at {
@@ -518,17 +479,84 @@ impl Broker {
     }
 }
 
+/// Atomically and durably write `data` to `path` via a unique `create_new`
+/// sibling temp file `<path>.tmp.<pid>.<nonce>` with mode `0600`, fsyncing
+/// both the temp file and the parent directory. Cleans up the temp file on
+/// write or rename error.
+fn write_atomic_secure(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let pid = std::process::id();
+    let nonce = rand_suffix();
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(format!(".tmp.{pid}.{nonce}"));
+    let tmp = PathBuf::from(tmp_os);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| anyhow::anyhow!("io: {e}"))?;
+    let write_res: anyhow::Result<()> = (|| {
+        f.write_all(data).map_err(|e| anyhow::anyhow!("io: {e}"))?;
+        f.sync_all().map_err(|e| anyhow::anyhow!("fsync: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| anyhow::anyhow!("io: {e}"))?;
+        }
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!("io: {e}"));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(f) = fs::File::open(parent) {
+        let _ = f.sync_all();
+    }
+    Ok(())
+}
+
+/// Load master key from a file path, enforcing `0600` (no group/other bits) on
+/// Unix and zeroizing the read buffer on drop.
+fn load_master_key_from_file(path: &Path) -> anyhow::Result<MasterKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .map_err(|e| anyhow::anyhow!("io: {e}"))?
+            .permissions()
+            .mode();
+        anyhow::ensure!(
+            mode & 0o077 == 0,
+            "key file {} has overly permissive mode {:04o}; must be 0600 or stricter",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    let hex = Zeroizing::new(fs::read_to_string(path).map_err(|e| anyhow::anyhow!("io: {e}"))?);
+    MasterKey::from_hex(hex.trim())
+}
+
 /// Load master key from env var or key file.
 fn load_master_key() -> anyhow::Result<MasterKey> {
     if let Ok(hex) = std::env::var("TOOLCAGE_BROKER_KEY") {
+        let hex = Zeroizing::new(hex);
         return MasterKey::from_hex(&hex);
     }
     if let Ok(path) = std::env::var("TOOLCAGE_BROKER_KEY_FILE") {
-        let hex = fs::read_to_string(&path)
-            .map_err(|e| anyhow::anyhow!("io: {e}"))?
-            .trim()
-            .to_string();
-        return MasterKey::from_hex(&hex);
+        return load_master_key_from_file(Path::new(&path));
     }
     Err(anyhow::anyhow!(
         "master key not set: set TOOLCAGE_BROKER_KEY or TOOLCAGE_BROKER_KEY_FILE"
@@ -582,6 +610,35 @@ fn rand_suffix() -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+/// Verify that a request target path is clean before matching a path-scoped
+/// credential (BRK-01): prevents dot-segment traversal (`/repos/acme/../evil`),
+/// path-parameter dot tricks (`/repos/acme/..;a/evil`), percent-encoded
+/// traversal/separators (`%2e`, `%2f`, `%5c`), scheme-relative targets (`//`),
+/// backslashes, fragments, and control/whitespace characters.
+fn path_is_clean_cred(p: &str) -> bool {
+    if !p.starts_with('/') || p.starts_with("//") {
+        return false;
+    }
+    if !p
+        .bytes()
+        .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'\\' | b'"' | b'<' | b'#'))
+    {
+        return false;
+    }
+    let path_only = p.split('?').next().unwrap_or(p);
+    let lower = path_only.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    for seg in path_only.split('/') {
+        let base = seg.split(';').next().unwrap_or(seg);
+        if base == "." || base == ".." {
+            return false;
+        }
+    }
+    true
 }
 
 /// Trailing-`/**` match only (same semantics as policy paths): exact or under prefix.
@@ -1219,4 +1276,132 @@ fn broker_inject_unknown_name_returns_none() {
         encrypted_value: None,
     });
     assert_eq!(b.inject("nonexistent", "github", "GET", "/"), None);
+}
+
+#[test]
+fn brk01_path_traversal_and_encoded_bypass_rejected_for_scoped_credentials() {
+    let mut b = Broker::new();
+    b.insert(Credential {
+        name: "scoped".into(),
+        value: "secret-val".into(),
+        use_with: "github".into(),
+        methods: vec![],
+        paths: vec!["/repos/acme/**".into()],
+        expires_at: None,
+        encrypted_value: None,
+    });
+    // Clean paths (including query strings) match.
+    assert_eq!(
+        b.inject("scoped", "github", "GET", "/repos/acme/app"),
+        Some("secret-val")
+    );
+    assert_eq!(
+        b.inject("scoped", "github", "GET", "/repos/acme?page=1"),
+        Some("secret-val")
+    );
+    assert_eq!(
+        b.inject("scoped", "github", "GET", "/repos/acme/app?page=2"),
+        Some("secret-val")
+    );
+
+    // Traversal, matrix params, encoded slashes/dots, scheme-relative, fragments rejected.
+    for bad in [
+        "/repos/acme/../evil",
+        "/repos/acme/..;x/evil",
+        "/repos/acme/./evil",
+        "/repos/acme/.;x/evil",
+        "/repos/acme/%2e%2e/evil",
+        "/repos/acme/%2E%2E/evil",
+        "/repos/acme/%2f../evil",
+        "/repos/acme/%5c../evil",
+        "//evil.com/repos/acme",
+        "/repos/acme\\..\\evil",
+        "/repos/acme#frag",
+        "/repos/acme/app HTTP/1.1",
+        "repos/acme/app",
+    ] {
+        assert_eq!(
+            b.inject("scoped", "github", "GET", bad),
+            None,
+            "path {bad:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn brk02_save_and_rotate_use_unique_tmp_and_leave_clean_dir() {
+    let dir = std::env::temp_dir().join(format!(
+        "tc-brk02-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("broker.json");
+    // A pre-existing predictable `.tmp` file must not interfere or be clobbered.
+    let decoy = dir.join("broker.json.tmp");
+    std::fs::write(&decoy, b"decoy").unwrap();
+
+    let key_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let key_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let mut b = Broker::new();
+    b.set_master_key(key_a).unwrap();
+    b.insert(Credential {
+        name: "gh".into(),
+        value: "tok".into(),
+        use_with: "github".into(),
+        methods: vec![],
+        paths: vec![],
+        expires_at: None,
+        encrypted_value: None,
+    });
+    b.save(&path).unwrap();
+    assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+
+    b.rotate(&path, key_b).unwrap();
+    assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // No leftover `.tmp.<pid>.<nonce>` sibling files.
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("broker.json.tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn brk03_key_file_rejects_group_or_world_readable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "tc-brk03-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_path = dir.join("master.key");
+    let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    std::fs::write(&key_path, format!("{key_hex}\n")).unwrap();
+
+    for bad_mode in [0o644, 0o640, 0o604, 0o660, 0o666] {
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        assert!(
+            load_master_key_from_file(&key_path).is_err(),
+            "mode {bad_mode:04o} must be rejected"
+        );
+    }
+
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mk = load_master_key_from_file(&key_path).unwrap();
+    assert_eq!(mk.as_bytes().len(), MASTER_KEY_LEN);
+    let _ = std::fs::remove_dir_all(&dir);
 }

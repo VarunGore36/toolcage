@@ -4,7 +4,7 @@
 //! without panicking, and hash chain verification must be deterministic.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use toolcage_audit::{Event, Writer, verify, hash_for, hash_event};
+use toolcage_audit::{Event, Writer};
 
 fn field(data: &[u8], start: usize, len: usize) -> Option<String> {
     let end = (start + len).min(data.len());
@@ -37,27 +37,24 @@ fuzz_target!(|data: &[u8]| {
     if data.is_empty() {
         return;
     }
-    
-    // Test hash_event
-    let event = make_event(data, 0);
-    let _ = hash_event(&event);
-    
+
     // Test hash_for
-    let _ = hash_for("prev", &event);
-    
-    // Test Writer with in-memory buffer
+    let event = make_event(data, 0);
+    let _ = toolcage_audit::hash_for("prev", &serde_json::to_value(&event).unwrap());
+
+    // Test Writer with temp log file
     let dir = std::env::temp_dir().join(format!("tc-fuzz-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("audit.jsonl");
     let _ = std::fs::remove_file(&path);
-    
+
     if let Ok(mut writer) = Writer::open(&path) {
-        let mut event = make_event(data, 0);
+        let event = make_event(data, 0);
         let _ = writer.append(event);
     }
-    
+
     // Test verify (should handle malformed logs gracefully)
-    let _ = verify(&path);
-    
+    let _ = toolcage_audit::verify(&path);
+
     let _ = std::fs::remove_dir_all(&dir);
 });

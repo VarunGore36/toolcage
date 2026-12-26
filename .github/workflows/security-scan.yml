@@ -1,13 +1,16 @@
 # Nightly dependency-security scan: the RustSec advisory DB updates daily,
 # so a lockfile that was clean at merge time can be vulnerable by morning.
 # Fails the scheduled run (visible in the Actions tab) — it does not touch
-# code or open PRs automatically; triage happens in audit.toml/deny.toml.
+# code or open PRs automatically; triage happens in .cargo/audit.toml and deny.toml.
 name: security-scan
 
 on:
   schedule:
     - cron: "0 5 * * *" # daily 05:00 UTC
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   scan:

@@ -39,7 +39,10 @@ fn python_client_allows_and_denies() {
 import sys
 sys.path.insert(0, {client_dir:?})
 from toolcage import Toolcage
-tc = Toolcage({policy:?}, {audit:?}, {bin:?})
+default_tc = Toolcage({policy:?}, {audit:?}, {bin:?})
+assert default_tc.unsafe_no_isolation is False, "default client must not run unconfined"
+assert "--unsafe-no-isolation" not in default_tc._build_argv("read_file", {{"path": "/workspace/x"}})
+tc = Toolcage({policy:?}, {audit:?}, {bin:?}, unsafe_no_isolation=True)
 out = tc.call("read_file", {{"path": "/workspace/x"}})
 assert out["path"] == "/workspace/x", out
 assert out["checked"], out
@@ -118,7 +121,11 @@ fn ts_client_allows_and_denies() {
         format!(
             r#"
 import {{ Toolcage }} from "{client}";
-const tc = new Toolcage({policy:?}, {audit:?}, {bin:?});
+const defaultTc = new Toolcage({policy:?}, {audit:?}, {bin:?});
+if (defaultTc.buildArgs("read_file", {{ path: "/workspace/x" }}).includes("--unsafe-no-isolation")) {{
+  throw new Error("default client must not pass --unsafe-no-isolation");
+}}
+const tc = new Toolcage({policy:?}, {audit:?}, {bin:?}, {{ unsafeNoIsolation: true }});
 const out = tc.call("read_file", {{ path: "/workspace/x" }}) as {{ path: string; checked: string[] }};
 if (out.path !== "/workspace/x" || !out.checked) throw new Error(JSON.stringify(out));
 let denied = false;

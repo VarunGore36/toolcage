@@ -241,7 +241,7 @@ type AuditOp = Audit;
 enum ApprovalOp {
     /// List pending approval requests.
     List {
-        /// Path to the approval queue file (defaults to <audit-dir>/approval-queue.json).
+        /// Path to the approval queue file (required, e.g. <audit>.approval-queue.json).
         #[arg(long)]
         queue_path: Option<PathBuf>,
     },
@@ -249,7 +249,7 @@ enum ApprovalOp {
     Approve {
         #[arg(long)]
         id: String,
-        /// Path to the approval queue file (defaults to <audit-dir>/approval-queue.json).
+        /// Path to the approval queue file (required, e.g. <audit>.approval-queue.json).
         #[arg(long)]
         queue_path: Option<PathBuf>,
     },
@@ -257,7 +257,7 @@ enum ApprovalOp {
     Deny {
         #[arg(long)]
         id: String,
-        /// Path to the approval queue file (defaults to <audit-dir>/approval-queue.json).
+        /// Path to the approval queue file (required, e.g. <audit>.approval-queue.json).
         #[arg(long)]
         queue_path: Option<PathBuf>,
     },
@@ -460,6 +460,46 @@ fn tier_honors_min(tier: toolcage_backend::Tier, min_isolation: &str) -> bool {
     )
 }
 
+/// Resolve a path for containment checks even when the target (or multiple
+/// parent directories) does not exist yet: anchors relative paths to cwd,
+/// walks up to the deepest existing ancestor, canonicalizes it, and re-appends
+/// the remaining components (handling `.` and `..`).
+fn resolve_for_containment(p: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let raw = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    if let Ok(canon) = std::fs::canonicalize(&raw) {
+        return canon;
+    }
+    let mut comps: Vec<Component<'_>> = raw.components().collect();
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    while !comps.is_empty() {
+        let candidate: PathBuf = comps.iter().collect();
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            let mut out = canon;
+            for c in tail.into_iter().rev() {
+                match c {
+                    Component::Normal(s) => out.push(s),
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return out;
+        }
+        if let Some(last) = comps.pop() {
+            tail.push(last);
+        }
+    }
+    raw
+}
+
 /// I6 / I2 guard: the guest has read-write access to `workspace`, so host
 /// control files (policy YAML, audit log, capability/signing keys) must never
 /// live inside it. Otherwise a guest can edit its own policy, rewrite the
@@ -468,14 +508,9 @@ fn reject_control_files_in_workspace(
     workspace: &std::path::Path,
     control_files: &[Option<&std::path::Path>],
 ) {
-    let ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let ws = resolve_for_containment(workspace);
     for f in control_files.iter().flatten() {
-        let abs = std::fs::canonicalize(f).unwrap_or_else(|_| {
-            f.parent()
-                .and_then(|p| std::fs::canonicalize(p).ok())
-                .map(|p| p.join(f.file_name().unwrap_or_default()))
-                .unwrap_or_else(|| f.to_path_buf())
-        });
+        let abs = resolve_for_containment(f);
         if abs.starts_with(&ws) {
             eprintln!(
                 "denied: host control file {} lies inside writable workspace {} (I6)",
@@ -536,6 +571,11 @@ fn budget_file(audit: &std::path::Path) -> PathBuf {
     PathBuf::from(format!("{}.budgets.json", audit.display()))
 }
 
+/// Approval queue persistence file derived from an audit log path.
+fn approval_queue_file(audit: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.approval-queue.json", audit.display()))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -550,6 +590,35 @@ mod tests {
         assert_ne!(a, b, "distinct logs must not share a budget store");
         // The old with_extension naming collapsed them all.
         assert_ne!(a, Path::new("audit.budgets.json"));
+    }
+
+    #[test]
+    fn approval_queue_file_appends_suffix() {
+        use super::approval_queue_file;
+        use std::path::Path;
+        let q = approval_queue_file(Path::new("/var/log/audit.jsonl"));
+        assert_eq!(q, Path::new("/var/log/audit.jsonl.approval-queue.json"));
+    }
+
+    #[test]
+    fn resolve_for_containment_handles_relative_and_missing_ancestors() {
+        use super::resolve_for_containment;
+        use std::path::Path;
+        let ws = resolve_for_containment(Path::new("."));
+        let rel = resolve_for_containment(Path::new("nonexistent_dir/sub/audit.jsonl"));
+        assert!(
+            rel.starts_with(&ws),
+            "relative nested path {} must resolve inside cwd {}",
+            rel.display(),
+            ws.display()
+        );
+        let bare = resolve_for_containment(Path::new("not_yet_created_audit.jsonl"));
+        assert!(
+            bare.starts_with(&ws),
+            "bare relative file {} must resolve inside cwd {}",
+            bare.display(),
+            ws.display()
+        );
     }
 }
 
@@ -577,24 +646,52 @@ fn build_revocations(
     rl
 }
 
-/// Write secret material (keys / tokens / credentials) mode 0600:
-/// `fs::write` defaults to 0644, which leaves secret bytes world-readable
-/// on a multi-user host.
+/// Write secret material (keys / tokens / credentials) atomically mode 0600:
+/// creates a unique sibling temp file with `create_new` + mode 0600, fsyncs,
+/// enforces 0600 permissions, and renames over `path` (eliminating 0644 TOCTOU
+/// and symlink-following hazards).
 fn write_secret(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::fs::OpenOptions;
     use std::io::Write as _;
+    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(bytes)?;
-    // chmod, not just create-mode: `mode(0o600)` is masked by the umask
-    // (0o600 & !umask), so the actual permissions depend on who ran it. The
-    // file must be 0600 for everybody.
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(&tmp)?;
+    let res: anyhow::Result<()> = (|| {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        // chmod, not just create-mode: `mode(0o600)` is masked by the umask,
+        // so enforce exact 0600 before publishing.
+        #[cfg(unix)]
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -729,31 +826,16 @@ enum TokenOp {
     },
 }
 
-/// True when a route() error is a POLICY denial (the only thing learn mode
-/// should propose from). Token denials ([token:*]), missing-argument denials
-/// ([args:*]), approval pauses, and infrastructure errors (isolation
-/// unavailable, audit failures, backend errors) are not policy decisions:
-/// recording them proposed allowlist additions for problems an allowlist
-/// cannot fix, social-engineering the review.
+/// True when a route() error is an allowlist-remediable POLICY denial (the
+/// only thing learn mode should propose from). Token denials, missing-argument
+/// denials, shell/metadata blocks, approval pauses, and infrastructure errors
+/// are excluded so learn mode cannot social-engineer operator review.
 fn is_policy_denial(e: &anyhow::Error) -> bool {
     let msg = e.to_string();
-    if !msg.starts_with("denied ") {
-        return false;
-    }
-    // The first bracketed tag names the denial family. Rule-id lists
-    // (["deny:..."], [fs:...], [net:...]) are policy decisions; the token and
-    // argument families are not — recording those would propose allowlisting
-    // for problems an allowlist cannot fix.
-    let tag = msg
-        .trim_start_matches("denied")
-        .trim_start()
-        .trim_start_matches('[')
-        .trim_start_matches('"')
-        .split([':', ']'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    tag != "token" && tag != "args"
+    msg.contains("\"net:deny-default\"")
+        || msg.contains("\"fs:deny-default\"")
+        || msg.contains("\"fs:deny-ro\"")
+        || msg.contains("\"deny:exec-not-allowlisted\"")
 }
 
 fn load_key(p: &Option<PathBuf>) -> anyhow::Result<Option<toolcage_capability::Key>> {
@@ -804,9 +886,24 @@ fn main() -> anyhow::Result<()> {
             // Resolve workspace to an absolute path so it works from inside the
             // namespace regardless of cwd changes.
             let workspace = std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
-            reject_control_files_in_workspace(&workspace, &[Some(&policy), Some(&audit)]);
+            let qpath = approval_queue_file(&audit);
+            reject_control_files_in_workspace(
+                &workspace,
+                &[Some(&policy), Some(&audit), Some(&qpath)],
+            );
 
             if dry_run {
+                if !tier_honors_min(t, &pol.min_isolation) {
+                    eprintln!(
+                        "denied: tier {tier} cannot honor min_isolation {}",
+                        pol.min_isolation
+                    );
+                    std::process::exit(2);
+                }
+                if unsafe_no_isolation && t != toolcage_backend::Tier::Tier0 {
+                    eprintln!("denied: --unsafe-no-isolation conflicts with --tier {tier}");
+                    std::process::exit(2);
+                }
                 // Dry run: validate policy and command without executing
                 // Create supervisor without backend for dry-run
                 let sup = toolcage_supervisor::Supervisor {
@@ -854,6 +951,7 @@ fn main() -> anyhow::Result<()> {
                 workspace: workspace.display().to_string(),
             };
             let backend = wire_backend(&tier, t, &pol, &spec, unsafe_no_isolation);
+            let approval_queue = toolcage_approval::Queue::load(&qpath)?;
             let mut sup = toolcage_supervisor::Supervisor {
                 policy: pol,
                 audit_path: audit,
@@ -863,8 +961,8 @@ fn main() -> anyhow::Result<()> {
                 allow_unisolated: unsafe_no_isolation,
                 cap_key: None,
                 token_rev_id: String::default(),
-                approval_queue: toolcage_approval::Queue::default(),
-                approval_queue_path: None,
+                approval_queue,
+                approval_queue_path: Some(qpath),
                 policy_path: None,
                 hot_reload: false,
                 #[cfg(feature = "cedar")]
@@ -877,6 +975,10 @@ fn main() -> anyhow::Result<()> {
             // Explicit: the exit() calls below skip Supervisor's Drop.
             sup.teardown();
             if !o.allowed {
+                if o.rule_ids.iter().any(|r| r == "approval:required") {
+                    eprintln!("paused: approval required {:?}", o.rule_ids);
+                    std::process::exit(3);
+                }
                 explain::report_denial(&o.rule_ids);
                 std::process::exit(2);
             }
@@ -957,6 +1059,9 @@ fn main() -> anyhow::Result<()> {
             // Persistent egress budget file, tied to the audit log so repeated
             // `fetch` calls accumulate damage across invocations (restart-safe).
             let budget_file = budget_file(&audit);
+            let qpath = approval_queue_file(&audit);
+            let approval_queue = toolcage_approval::Queue::load(&qpath)?;
+            let tok = load_token(&token)?;
             let mut sup = toolcage_supervisor::Supervisor {
                 policy: pol,
                 audit_path: audit,
@@ -965,9 +1070,9 @@ fn main() -> anyhow::Result<()> {
                 backend: None,
                 allow_unisolated: false,
                 cap_key,
-                token_rev_id: String::default(),
-                approval_queue: toolcage_approval::Queue::default(),
-                approval_queue_path: None,
+                token_rev_id: tok.as_ref().map(|t| t.rev_id.clone()).unwrap_or_default(),
+                approval_queue,
+                approval_queue_path: Some(qpath),
                 policy_path: None,
                 hot_reload: false,
                 #[cfg(feature = "cedar")]
@@ -998,7 +1103,6 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            let tok = load_token(&token)?;
             let mut rl = build_revocations(&revocations, tok.as_ref());
             // Merge revocations from a persisted file (token revoke output).
             if let Some(f) = &revocation_file {
@@ -1052,28 +1156,23 @@ fn main() -> anyhow::Result<()> {
             PolicyOp::SchemaCheck { policy, schema } => {
                 let text = std::fs::read_to_string(&policy)
                     .with_context(|| format!("read policy from {}", policy.display()))?;
-
-                // Parse as generic YAML to check basic structure
-                let _: serde_yaml::Value = serde_yaml::from_str(&text)?;
-
-                // If a custom schema is provided, validate against it
+                let _ = toolcage_policy::load_yaml(&text)?;
                 if let Some(schema_path) = schema {
-                    let schema_text = std::fs::read_to_string(&schema_path)
-                        .with_context(|| format!("read schema from {}", schema_path.display()))?;
-                    let _: serde_yaml::Value = serde_yaml::from_str(&schema_text)?;
-                    println!(
-                        "policy {} validates against custom schema {}",
-                        policy.display(),
+                    anyhow::bail!(
+                        "custom schema validation ({}) is not implemented; built-in policy v0 validation ran via `policy validate`",
                         schema_path.display()
                     );
-                } else {
-                    // Default: just verify the policy is valid YAML
-                    println!("policy {} is valid YAML", policy.display());
                 }
+                println!("policy {} passes policy v0 schema check", policy.display());
             }
-            PolicyOp::Generate { out, name: _ } => {
-                let sample = r#"# Sample toolcage policy v0
-tool: sample-policy
+            PolicyOp::Generate { out, name } => {
+                anyhow::ensure!(
+                    !name.contains(['\n', '\r']),
+                    "policy name must not contain newlines"
+                );
+                let sample = format!(
+                    r#"# Sample toolcage policy v0
+tool: {name}
 version: 0
 min_isolation: tier0
 
@@ -1092,18 +1191,18 @@ net:
   hosts:
     - host: api.github.com
       methods: [GET, POST]
-      paths: ["/repos/*"]
+      paths: ["/repos/**"]
     - host: api.example.com
       methods: [GET]
-      paths: ["/v1/*"]
+      paths: ["/v1/**"]
 
 # Exec allowlist (argv-only, no shells)
 exec:
   allowlist:
-    - /bin/cat
-    - /bin/ls
-    - /usr/bin/curl
-    - /usr/bin/git
+    - cat
+    - ls
+    - curl
+    - git
 
 # Resource limits
 limits:
@@ -1115,15 +1214,14 @@ limits:
 # Approval gates
 approval:
   require_for:
-    - action: http.request
-      methods: [POST, PUT, DELETE]
-      hosts: ["github.com"]
+    - http.request: {{ methods: [POST, PUT, DELETE], hosts: ["api.github.com"] }}
 
 # Credentials (referenced by tokens)
 credentials:
   - name: github_token
-    use_with: github.com
-"#;
+    use_with: api.github.com
+"#
+                );
                 std::fs::write(&out, sample)?;
                 println!("Generated sample policy at {}", out.display());
             }
@@ -1374,8 +1472,11 @@ credentials:
                 revocations,
                 revocation_file,
                 learn,
-                background: _,
+                background,
             } => {
+                if background {
+                    anyhow::bail!("--background is not supported for stdio MCP transport");
+                }
                 let text = std::fs::read_to_string(&policy)
                     .with_context(|| format!("read policy from {}", policy.display()))?;
                 let pol = toolcage_policy::load_yaml(&text)?;
@@ -1389,6 +1490,7 @@ credentials:
                 }
                 // Persistent egress budget store, derived from the audit log.
                 let budget_file = budget_file(&audit);
+                let qpath = approval_queue_file(&audit);
                 let workspace =
                     std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
                 reject_control_files_in_workspace(
@@ -1396,8 +1498,10 @@ credentials:
                     &[
                         Some(&policy),
                         Some(&audit),
+                        Some(&qpath),
                         key_hex.as_deref(),
                         token.as_deref(),
+                        revocation_file.as_deref(),
                     ],
                 );
                 let spec = toolcage_backend::SessionSpec {
@@ -1411,6 +1515,7 @@ credentials:
                 // Tools run as contained guest processes under the same policy and
                 // audit trail as `run` — a poisoned tool is a sandboxed process.
                 let backend = wire_backend(&tier, t, &pol, &spec, unsafe_no_isolation);
+                let approval_queue = toolcage_approval::Queue::load(&qpath)?;
                 let mut sup = toolcage_supervisor::Supervisor {
                     policy: pol,
                     audit_path: audit,
@@ -1419,11 +1524,15 @@ credentials:
                     backend,
                     allow_unisolated: unsafe_no_isolation,
                     cap_key,
-                    token_rev_id: String::default(),
-                    approval_queue: toolcage_approval::Queue::default(),
-                    approval_queue_path: None,
+                    token_rev_id: tok.as_ref().map(|t| t.rev_id.clone()).unwrap_or_default(),
+                    approval_queue,
+                    approval_queue_path: Some(qpath),
                     policy_path: None,
                     hot_reload: false,
+                    #[cfg(feature = "cedar")]
+                    cedar_engine: None,
+                    #[cfg(feature = "hot-reload")]
+                    policy_watcher: None,
                 };
                 let broker = toolcage_broker::Broker::new();
                 let mut proxy = toolcage_proxy::Proxy::new()?;
@@ -1453,6 +1562,9 @@ credentials:
                         }
                         match available.iter().position(|&b| b == b'\n') {
                             Some(i) => {
+                                if !oversized && buf.len() + i > cap {
+                                    oversized = true;
+                                }
                                 if !oversized {
                                     buf.extend_from_slice(&available[..i]);
                                 }
@@ -1499,7 +1611,18 @@ credentials:
                         }
                         Frame::Line(line) => line,
                     };
-                    let line = String::from_utf8(line)?;
+                    let line = match String::from_utf8(line) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let r = toolcage_mcp::RpcResp::error(
+                                serde_json::Value::Null,
+                                toolcage_mcp::PARSE_ERROR,
+                                "invalid utf-8",
+                            );
+                            println!("{}", serde_json::to_string(&r)?);
+                            continue;
+                        }
+                    };
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -1525,11 +1648,12 @@ credentials:
                     let req: toolcage_mcp::RpcReq = match serde_json::from_value(raw) {
                         Ok(r) => r,
                         Err(e) => {
-                            // Parse error: the id is unknowable, so it is null.
+                            // Valid JSON that does not match the JSON-RPC 2.0
+                            // request object shape is INVALID_REQUEST (-32600).
                             let r = toolcage_mcp::RpcResp::error(
                                 serde_json::Value::Null,
-                                toolcage_mcp::PARSE_ERROR,
-                                format!("parse error: {e}"),
+                                toolcage_mcp::INVALID_REQUEST,
+                                format!("invalid request: {e}"),
                             );
                             println!("{}", serde_json::to_string(&r)?);
                             continue;
@@ -1626,7 +1750,7 @@ credentials:
                 let text = std::fs::read_to_string(&policy)
                     .with_context(|| format!("read policy from {}", policy.display()))?;
                 let pol = toolcage_policy::load_yaml(&text)?;
-                validate_dual_auth(&token, &key_hex, "mcp serve")?;
+                validate_dual_auth(&token, &key_hex, "mcp call")?;
                 let t = toolcage_backend::Tier::parse(&tier)?;
                 let cap_key = load_key(&key_hex)?;
                 let tok = load_token(&token)?;
@@ -1636,6 +1760,7 @@ credentials:
                 }
                 // Persistent egress budget store, derived from the audit log.
                 let budget_file = budget_file(&audit);
+                let qpath = approval_queue_file(&audit);
                 let workspace =
                     std::fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
                 reject_control_files_in_workspace(
@@ -1643,8 +1768,10 @@ credentials:
                     &[
                         Some(&policy),
                         Some(&audit),
+                        Some(&qpath),
                         key_hex.as_deref(),
                         token.as_deref(),
+                        revocation_file.as_deref(),
                     ],
                 );
                 let spec = toolcage_backend::SessionSpec {
@@ -1656,6 +1783,7 @@ credentials:
                     workspace: workspace.display().to_string(),
                 };
                 let backend = wire_backend(&tier, t, &pol, &spec, unsafe_no_isolation);
+                let approval_queue = toolcage_approval::Queue::load(&qpath)?;
                 let mut sup = toolcage_supervisor::Supervisor {
                     policy: pol,
                     audit_path: audit,
@@ -1664,11 +1792,15 @@ credentials:
                     backend,
                     allow_unisolated: unsafe_no_isolation,
                     cap_key,
-                    token_rev_id: String::default(),
-                    approval_queue: toolcage_approval::Queue::default(),
-                    approval_queue_path: None,
+                    token_rev_id: tok.as_ref().map(|t| t.rev_id.clone()).unwrap_or_default(),
+                    approval_queue,
+                    approval_queue_path: Some(qpath),
                     policy_path: None,
                     hot_reload: false,
+                    #[cfg(feature = "cedar")]
+                    cedar_engine: None,
+                    #[cfg(feature = "hot-reload")]
+                    policy_watcher: None,
                 };
                 let broker = toolcage_broker::Broker::new();
                 let mut proxy = toolcage_proxy::Proxy::new()?;
@@ -1726,13 +1858,13 @@ credentials:
                     // Validate the server command against the policy
                     let text = std::fs::read_to_string(&policy)
                         .with_context(|| format!("read policy from {}", policy.display()))?;
-                    let _pol = toolcage_policy::load_yaml(&text)?;
+                    let pol = toolcage_policy::load_yaml(&text)?;
                     let argv: Vec<String> = command
                         .to_string_lossy()
                         .split_whitespace()
                         .map(|s| s.to_string())
                         .collect();
-                    toolcage_mcp::check_server_cmd(&argv)
+                    toolcage_mcp::check_server_cmd_with_policy(&pol, &argv)
                         .with_context(|| "server command validation failed".to_string())?;
 
                     // Register the server
@@ -1761,16 +1893,16 @@ credentials:
                 McpServerOp::Check { command, policy } => {
                     let text = std::fs::read_to_string(&policy)
                         .with_context(|| format!("read policy from {}", policy.display()))?;
-                    let _pol = toolcage_policy::load_yaml(&text)?;
+                    let pol = toolcage_policy::load_yaml(&text)?;
                     let argv: Vec<String> = command
                         .to_string_lossy()
                         .split_whitespace()
                         .map(|s| s.to_string())
                         .collect();
-                    match toolcage_mcp::check_server_cmd(&argv) {
+                    match toolcage_mcp::check_server_cmd_with_policy(&pol, &argv) {
                         Ok(()) => println!("MCP server '{}' is valid", command.display()),
-                        Err(_) => {
-                            eprintln!("MCP server '{}' is invalid", command.display());
+                        Err(e) => {
+                            eprintln!("MCP server '{}' is invalid: {e}", command.display());
                             std::process::exit(2);
                         }
                     }
@@ -1779,10 +1911,10 @@ credentials:
         },
         Cmd::Approval { op } => match op {
             ApprovalOp::List { queue_path } => {
-                let queue_path = queue_path
-                    .unwrap_or_else(|| std::env::temp_dir().join("toolcage-approval-queue.json"));
-                let queue = toolcage_approval::Queue::load(&queue_path)
-                    .unwrap_or_else(|_| toolcage_approval::Queue::default());
+                let queue_path = queue_path.ok_or_else(|| {
+                    anyhow::anyhow!("--queue-path is required (e.g. <audit>.approval-queue.json)")
+                })?;
+                let queue = toolcage_approval::Queue::load(&queue_path)?;
                 let pending = queue.list_pending();
                 if pending.is_empty() {
                     println!("No pending approval requests");
@@ -1797,12 +1929,12 @@ credentials:
                 }
             }
             ApprovalOp::Approve { id, queue_path } => {
-                let queue_path = queue_path
-                    .unwrap_or_else(|| std::env::temp_dir().join("toolcage-approval-queue.json"));
-                let mut queue = toolcage_approval::Queue::load(&queue_path)
-                    .unwrap_or_else(|_| toolcage_approval::Queue::default());
+                let queue_path = queue_path.ok_or_else(|| {
+                    anyhow::anyhow!("--queue-path is required (e.g. <audit>.approval-queue.json)")
+                })?;
+                let mut queue = toolcage_approval::Queue::load(&queue_path)?;
                 if queue.decide(&id, toolcage_approval::Verdict::Approve) {
-                    queue.save(&queue_path).unwrap();
+                    queue.save(&queue_path)?;
                     println!("Approved request {}", id);
                 } else {
                     eprintln!("Request {} not found or already decided", id);
@@ -1810,12 +1942,12 @@ credentials:
                 }
             }
             ApprovalOp::Deny { id, queue_path } => {
-                let queue_path = queue_path
-                    .unwrap_or_else(|| std::env::temp_dir().join("toolcage-approval-queue.json"));
-                let mut queue = toolcage_approval::Queue::load(&queue_path)
-                    .unwrap_or_else(|_| toolcage_approval::Queue::default());
+                let queue_path = queue_path.ok_or_else(|| {
+                    anyhow::anyhow!("--queue-path is required (e.g. <audit>.approval-queue.json)")
+                })?;
+                let mut queue = toolcage_approval::Queue::load(&queue_path)?;
                 if queue.decide(&id, toolcage_approval::Verdict::Deny) {
-                    queue.save(&queue_path).unwrap();
+                    queue.save(&queue_path)?;
                     println!("Denied request {}", id);
                 } else {
                     eprintln!("Request {} not found or already decided", id);
@@ -1868,20 +2000,20 @@ credentials:
             Audit::Verify { log, pubkey, index } => {
                 if let Some(idx) = index {
                     // Verify Merkle inclusion proof for specific event index
-                    let (_n, head) = if let Some(pkf) = pubkey {
+                    let (_n, _head) = if let Some(pkf) = pubkey {
                         let pk = parse_hex32(&std::fs::read_to_string(&pkf)?)?;
                         toolcage_audit::verify_with_pubkey(&log, Some(&pk))?
                     } else {
                         toolcage_audit::verify(&log)?
                     };
-                    // Load the Merkle tree and verify inclusion proof
-                    let proof = toolcage_audit::get_inclusion_proof(&log, idx)?;
-                    let root_hash = toolcage_audit::MerkleHash(head.clone());
-                    if proof.verify(&root_hash) {
+                    // Load the Merkle tree and verify inclusion proof against its root
+                    let (proof, merkle_root) =
+                        toolcage_audit::get_inclusion_proof_with_root(&log, idx)?;
+                    if proof.verify(&merkle_root) {
                         println!("ok: inclusion proof verified for event {idx}");
                         println!("  leaf_index: {}", proof.leaf_index);
                         println!("  leaf_hash: {}", proof.leaf_hash);
-                        println!("  root_hash: {head}");
+                        println!("  root_hash: {merkle_root}");
                         println!("  siblings: {}", proof.siblings.len());
                     } else {
                         eprintln!("FAIL: inclusion proof verification failed for event {idx}");
@@ -2148,13 +2280,18 @@ credentials:
 
                 // Raw mode: just output raw JSON lines without parsing/filtering
                 if raw {
-                    let _f = std::fs::File::open(&log)
+                    let f = std::fs::File::open(&log)
                         .with_context(|| format!("read audit log {}", log.display()))?;
-                    for line in BufReader::new(std::fs::File::open(&log)?).lines() {
+                    let mut raw_lines: Vec<String> = Vec::new();
+                    for line in BufReader::new(f).lines() {
                         let line = line?;
                         if line.trim().is_empty() {
                             continue;
                         }
+                        raw_lines.push(line);
+                    }
+                    let start = raw_lines.len().saturating_sub(lines);
+                    for line in &raw_lines[start..] {
                         println!("{}", line);
                     }
                     if follow {
@@ -2167,12 +2304,17 @@ credentials:
                                 file.seek(std::io::SeekFrom::Start(pos))?;
                                 let mut reader = BufReader::new(file);
                                 let mut line = String::new();
-                                while reader.read_line(&mut line)? > 0 {
-                                    let line = line.trim_end();
-                                    if !line.is_empty() {
-                                        println!("{}", line);
+                                loop {
+                                    line.clear();
+                                    let n = reader.read_line(&mut line)?;
+                                    if n == 0 {
+                                        break;
                                     }
-                                    pos = metadata.len();
+                                    pos += n as u64;
+                                    let trimmed = line.trim_end();
+                                    if !trimmed.is_empty() {
+                                        println!("{}", trimmed);
+                                    }
                                 }
                             }
                         }
@@ -2227,10 +2369,10 @@ credentials:
                     .map(|s| s.split(',').map(|v| v.trim().to_string()).collect())
                     .unwrap_or_default();
 
-                let _f = std::fs::File::open(&log)
+                let f = std::fs::File::open(&log)
                     .with_context(|| format!("read audit log {}", log.display()))?;
                 let mut lines_vec: Vec<String> = Vec::new();
-                for line in BufReader::new(std::fs::File::open(&log)?).lines() {
+                for line in BufReader::new(f).lines() {
                     let line = line?;
                     if line.trim().is_empty() {
                         continue;
@@ -2238,15 +2380,11 @@ credentials:
                     lines_vec.push(line);
                 }
                 // Show last N lines (with timestamp filtering)
-                let start = if lines_vec.len() > lines {
-                    lines_vec.len() - lines
-                } else {
-                    0
-                };
+                let start = lines_vec.len().saturating_sub(lines);
                 for line in lines_vec[start..].iter() {
                     let event_opt = serde_json::from_str::<toolcage_audit::Event>(line).ok();
                     if let Some(ref event) = event_opt {
-                        let ts = event.ts_wall.parse::<i64>().unwrap_or(0);
+                        let ts = parse_ts(&event.ts_wall).unwrap_or(0);
                         if since_ts.is_some_and(|s| ts < s) || until_ts.is_some_and(|u| ts > u) {
                             continue;
                         }
@@ -2277,11 +2415,20 @@ credentials:
                             file.seek(std::io::SeekFrom::Start(pos))?;
                             let mut reader = BufReader::new(file);
                             let mut line = String::new();
-                            while reader.read_line(&mut line)? > 0 {
-                                let line = line.trim_end();
+                            loop {
+                                line.clear();
+                                let n = reader.read_line(&mut line)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                pos += n as u64;
+                                let trimmed = line.trim_end();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
                                 // Parse once for filtering
                                 let e: Result<toolcage_audit::Event, _> =
-                                    serde_json::from_str(line);
+                                    serde_json::from_str(trimmed);
                                 let mut pass = true;
                                 if let Ok(ref event) = e {
                                     if !sessions.is_empty() && !sessions.contains(&event.session) {
@@ -2301,35 +2448,29 @@ credentials:
                                     }
                                     // Timestamp filtering
                                     if pass {
-                                        let ts = event.ts_wall.parse::<i64>().unwrap_or(0);
+                                        let ts = parse_ts(&event.ts_wall).unwrap_or(0);
                                         if since_ts.is_some_and(|s| ts < s)
                                             || until_ts.is_some_and(|u| ts > u)
                                         {
                                             pass = false;
                                         }
                                     }
-                                } else {
-                                    // If we can't parse, skip unless no filters
-                                    if !sessions.is_empty()
-                                        || !actions.is_empty()
-                                        || !decisions.is_empty()
-                                        || since_ts.is_some()
-                                        || until_ts.is_some()
-                                    {
-                                        pass = false;
-                                    }
+                                } else if !sessions.is_empty()
+                                    || !actions.is_empty()
+                                    || !decisions.is_empty()
+                                    || since_ts.is_some()
+                                    || until_ts.is_some()
+                                {
+                                    pass = false;
                                 }
                                 if pass {
-                                    let event_opt =
-                                        serde_json::from_str::<toolcage_audit::Event>(line).ok();
-                                    let colored = event_opt
+                                    let colored = e
                                         .as_ref()
-                                        .map(|e| colorize(line, e))
-                                        .unwrap_or_else(|| line.to_string());
+                                        .ok()
+                                        .map(|ev| colorize(trimmed, ev))
+                                        .unwrap_or_else(|| trimmed.to_string());
                                     println!("{}", colored);
                                 }
-                                // Always advance position to metadata.len() after processing new content
-                                pos = metadata.len();
                             }
                         }
                     }

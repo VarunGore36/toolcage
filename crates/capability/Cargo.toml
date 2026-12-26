@@ -10,3 +10,4 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 anyhow = { workspace = true }
+zeroize = { workspace = true }

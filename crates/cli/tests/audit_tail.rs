@@ -1,22 +1,12 @@
 // Tests for `toolcage audit tail` command
 
-use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::Command;
 use tempfile::tempdir;
 
 fn toolcage() -> Command {
-    let bin = env::var("CARGO_BIN_EXE_toolcage").unwrap_or_else(|_| {
-        // Fallback for running tests outside of cargo test
-        // The binary is built at workspace_root/target/debug/toolcage-cli
-        let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        path.push("../../target/debug/toolcage-cli");
-        eprintln!("Using toolcage binary at: {}", path.display());
-        path.to_string_lossy().to_string()
-    });
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_toolcage-cli"));
     cmd.env("RUST_BACKTRACE", "1");
     cmd
 }

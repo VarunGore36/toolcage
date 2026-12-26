@@ -66,49 +66,45 @@ pub fn validate(msg: &GuestMsg) -> anyhow::Result<()> {
             // Shell/interpreter inline code by SHAPE (the header's claim):
             // the policy engine denies these upstream, but the guest agent is
             // the last gate before execve — a hostile or bypassed host path
-            // must not be able to smuggle `sh -c <string>` past it. Same
-            // denylist shape as policy: shell basenames + single-dash args
-            // containing 'c', interpreter inline flags.
-            let bin = argv[0]
-                .rsplit('/')
-                .next()
-                .unwrap_or(&argv[0])
-                .to_ascii_lowercase();
+            // must not be able to smuggle `sh -c <string>` or `env bash -c`
+            // past it. Scan every argv element for both shells and
+            // interpreters (including versioned names) and match bundled
+            // single-dash short flags as well as `--flag` / `--flag=val`.
             const SHELLS: &[&str] = &[
-                "sh", "bash", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "busybox",
+                "sh", "bash", "dash", "ash", "rbash", "zsh", "fish", "ksh", "mksh", "pdksh",
+                "tcsh", "csh", "busybox",
             ];
-            if SHELLS.iter().any(|s| *s == bin)
-                && argv[1..].iter().any(|a| {
-                    let b = a.as_bytes();
-                    b.len() >= 2 && b[0] == b'-' && b[1] != b'-' && a.contains('c')
-                })
-            {
-                anyhow::bail!("shell inline code is not allowed by shape");
-            }
+            const SHELL_FLAGS: &[&str] = &["-c", "-C", "--command"];
             const INTERPRETERS: &[(&str, &[&str])] = &[
                 ("python", &["-c", "-C"]),
                 ("python3", &["-c", "-C"]),
+                ("pypy", &["-c", "-C"]),
                 ("perl", &["-e", "-E", "-x"]),
                 ("ruby", &["-e", "-E", "-x"]),
                 ("node", &["-e", "-E", "-p", "-P", "--eval", "--print"]),
+                ("nodejs", &["-e", "-E", "-p", "-P", "--eval", "--print"]),
                 ("lua", &["-e", "-E"]),
-                ("php", &["-r", "-R"]),
+                ("php", &["-r", "-R", "-B", "-E"]),
             ];
             for a in argv {
-                let name = a.rsplit('/').next().unwrap_or(a).to_ascii_lowercase();
+                if SHELLS.iter().any(|s| matches_bin_name(a, s))
+                    && argv
+                        .iter()
+                        .any(|b| SHELL_FLAGS.iter().any(|f| matches_flag(b, f)))
+                {
+                    anyhow::bail!("shell inline code is not allowed by shape");
+                }
                 for (binname, flags) in INTERPRETERS {
-                    if name.starts_with(binname)
-                        && name[binname.len()..]
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+                    if matches_bin_name(a, binname)
                         && argv
                             .iter()
-                            .any(|b| flags.iter().any(|f| b == *f || b.starts_with(*f)))
+                            .any(|b| flags.iter().any(|f| matches_flag(b, f)))
                     {
                         anyhow::bail!("interpreter inline code is not allowed by shape");
                     }
                 }
             }
+            anyhow::ensure!(env_refs.len() <= 64, "too many env refs");
             for e in env_refs {
                 // Only placeholders cross the boundary: `secret:name` or
                 // `plain:name`, never values. Split at ':' and match the kind
@@ -125,7 +121,7 @@ pub fn validate(msg: &GuestMsg) -> anyhow::Result<()> {
                 );
                 // Env var names must follow the portable charset and must not
                 // be dangerous overrides that the guest could use to hijack its
-                // own runtime (LD_PRELOAD, LD_LIBRARY_PATH, ...).
+                // own runtime (LD_*, LUA_*, ...).
                 anyhow::ensure!(
                     name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                         && name
@@ -134,52 +130,65 @@ pub fn validate(msg: &GuestMsg) -> anyhow::Result<()> {
                             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_'),
                     "bad env ref name"
                 );
+                let upper = name.to_ascii_uppercase();
                 anyhow::ensure!(
-                    !matches!(
-                        name.to_ascii_uppercase().as_str(),
-                        "LD_PRELOAD"
-                            | "LD_LIBRARY_PATH"
-                            | "LD_AUDIT"
-                            | "LD_DEBUG"
-                            | "PATH"
-                            | "HOME"
-                            // Interpreter-hijack names: any of these steers an
-                            // injected exec into running guest-controlled code
-                            // under the intended argv (the guest is the
-                            // assumed adversary — A2/A3 in the threat model).
-                            | "BASH_ENV"
-                            | "ENV"
-                            | "SHELLOPTS"
-                            | "BASHOPTS"
-                            | "GLIBC_TUNABLES"
-                            | "NODE_OPTIONS"
-                            | "PYTHONSTARTUP"
-                            | "PYTHONPATH"
-                            | "PYTHONHOME"
-                            | "PERL5OPT"
-                            | "PERL5LIB"
-                            | "RUBYOPT"
-                            | "RUBYLIB"
-                            | "ZDOTDIR"
-                            | "GEM_HOME"
-                    ),
+                    !upper.starts_with("LD_")
+                        && !upper.starts_with("LUA_")
+                        && !matches!(
+                            upper.as_str(),
+                            "PATH"
+                                | "HOME"
+                                // Interpreter-hijack names: any of these steers an
+                                // injected exec into running guest-controlled code
+                                // under the intended argv (the guest is the
+                                // assumed adversary — A2/A3 in the threat model).
+                                | "BASH_ENV"
+                                | "ENV"
+                                | "SHELLOPTS"
+                                | "BASHOPTS"
+                                | "GLIBC_TUNABLES"
+                                | "GCONV_PATH"
+                                | "NODE_OPTIONS"
+                                | "NODE_PATH"
+                                | "PYTHONSTARTUP"
+                                | "PYTHONPATH"
+                                | "PYTHONHOME"
+                                | "PYTHONUSERBASE"
+                                | "PERL5OPT"
+                                | "PERL5LIB"
+                                | "PERLLIB"
+                                | "PERL5DB"
+                                | "RUBYOPT"
+                                | "RUBYLIB"
+                                | "ZDOTDIR"
+                                | "GEM_HOME"
+                                | "GEM_PATH"
+                                | "PHPRC"
+                                | "PHP_INI_SCAN_DIR"
+                                | "IFS"
+                                | "PROMPT_COMMAND"
+                                | "FPATH"
+                        ),
                     "dangerous env ref name"
                 );
             }
-            anyhow::ensure!(env_refs.len() <= 64, "too many env refs");
             Ok(())
         }
         GuestOp::PutFile { path, bytes } => {
-            // Path must be absolute and NUL-free: normalize_path() would turn a
-            // relative "workspace/foo" into "/workspace/foo" and accept it, but
-            // the consumer opens the raw string relative to cwd — a classic
-            // check-vs-use sandbox escape. NUL is rejected like argv (C APIs
-            // truncate at NUL, diverging the checked and opened paths).
+            // Path must be bounded, absolute, NUL-free, and free of '.' / '..'
+            // segments: lexical normalization alone does not prevent symlink
+            // traversal when an intermediate directory inside /workspace is a
+            // symlink outside /workspace.
+            anyhow::ensure!(path.len() <= 4096, "path too long");
             anyhow::ensure!(path.starts_with('/'), "path must be absolute");
             anyhow::ensure!(!path.contains('\0'), "nul in path");
-            // Canonicalize (resolve '.', '..', '//') then require the result to
-            // be /workspace or live under /workspace/. A bare starts_with would
-            // wrongly accept "/workspacex" and "/workspace/../etc/passwd".
+            anyhow::ensure!(
+                !path.split('/').any(|c| c == "." || c == ".."),
+                "dot path component not allowed"
+            );
+            // Canonicalize ('//', trailing '/') then require the result to be
+            // /workspace or live under /workspace/. A bare starts_with would
+            // wrongly accept "/workspacex".
             let np = normalize_path(path);
             anyhow::ensure!(
                 np == "/workspace" || np.starts_with("/workspace/"),
@@ -214,6 +223,33 @@ pub fn validate_reply(reply: &HostReply) -> anyhow::Result<()> {
         "bad note charset"
     );
     Ok(())
+}
+
+/// Match an executable basename (case-insensitive) allowing optional versioned
+/// suffixes made of ASCII digits, `.`, or `-` (e.g. `bash-5.2`, `python3.12`).
+fn matches_bin_name(arg: &str, base: &str) -> bool {
+    let name = arg.rsplit('/').next().unwrap_or(arg).to_ascii_lowercase();
+    name.strip_prefix(base).is_some_and(|rest| {
+        rest.bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+    })
+}
+
+/// Match a CLI flag against an argument, supporting both long flags
+/// (`--flag` / `--flag=val`) and bundled single-dash short flags (`-uc`, `-lc`).
+fn matches_flag(arg: &str, flag: &str) -> bool {
+    if flag.starts_with("--") {
+        arg == flag
+            || arg
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    } else if flag.len() == 2 && flag.starts_with('-') {
+        let ch = flag.as_bytes()[1];
+        let b = arg.as_bytes();
+        b.len() >= 2 && b[0] == b'-' && b[1] != b'-' && b[1..].contains(&ch)
+    } else {
+        arg == flag
+    }
 }
 
 /// Lexical fs normalization (no FS access): resolve '.', '..', '//', leading
@@ -497,12 +533,45 @@ mod tests {
             };
             assert!(validate(&m).is_err(), "path {p:?} must be rejected");
         }
-        // Canonicalized in-workspace paths are accepted.
+        // Dot components ('.' and '..') are rejected even when they lexically
+        // stay under /workspace, because an intermediate symlink would escape.
+        let dot_paths = [
+            "/workspace/./foo",
+            "/workspace/foo/../bar",
+            "/workspace/.",
+            "/workspace/..",
+        ];
+        for p in dot_paths {
+            let m = GuestMsg {
+                id: "1".into(),
+                op: GuestOp::PutFile {
+                    path: p.into(),
+                    bytes: 1,
+                },
+            };
+            assert!(
+                validate(&m).is_err(),
+                "dot component path {p:?} must be rejected"
+            );
+        }
+        // Over-long paths (> 4096 bytes) are rejected.
+        let long_path = format!("/workspace/{}", "a".repeat(4096));
+        assert!(
+            validate(&GuestMsg {
+                id: "1".into(),
+                op: GuestOp::PutFile {
+                    path: long_path,
+                    bytes: 1,
+                },
+            })
+            .is_err(),
+            "path > 4096 bytes must be rejected"
+        );
+        // Clean in-workspace paths are accepted.
         let good_paths = [
             "/workspace",
             "/workspace/",
-            "/workspace/./foo",
-            "/workspace/foo/../bar",
+            "/workspace/foo",
             "//workspace//foo",
         ];
         for p in good_paths {
@@ -515,6 +584,101 @@ mod tests {
             };
             assert!(validate(&m).is_ok(), "path {p:?} must be accepted");
         }
+    }
+
+    #[test]
+    fn shell_and_interpreter_bypasses_rejected() {
+        let mk = |argv: &[&str]| GuestMsg {
+            id: "1".into(),
+            op: GuestOp::Exec {
+                argv: argv.iter().map(|s| (*s).to_string()).collect(),
+                env_refs: vec![],
+            },
+        };
+        // Wrapper commands, additional shells, versioned shells, long/bundled flags.
+        for bad in [
+            &["/usr/bin/env", "bash", "-c", "id"][..],
+            &["timeout", "5", "ash", "-lc", "id"][..],
+            &["rbash", "--command", "id"][..],
+            &["mksh", "--command=id"][..],
+            &["pdksh", "-C", "id"][..],
+            &["/bin/bash-5.2", "-c", "id"][..],
+            &["/usr/bin/python3", "-uc", "import os"][..],
+            &["pypy3", "-c", "print(1)"][..],
+            &["nodejs", "-pe", "1+1"][..],
+            &["node", "--eval=1"][..],
+            &["php", "-B", "echo 1;"][..],
+            &["php8.3", "-E", "echo 1;"][..],
+            &["perl", "-we", "system('id')"][..],
+        ] {
+            assert!(
+                validate(&mk(bad)).is_err(),
+                "shape gate must reject {bad:?}"
+            );
+        }
+        // Benign invocations still pass.
+        for good in [
+            &["/usr/bin/python3", "--version"][..],
+            &["node", "--version"][..],
+            &["php", "script.php"][..],
+            &["/bin/echo", "--command=hello"][..],
+        ] {
+            assert!(
+                validate(&mk(good)).is_ok(),
+                "shape gate must allow {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_env_ref_denylist_and_early_count_bound() {
+        for bad_name in [
+            "LD_DYNAMIC_WEAK",
+            "LD_ORIGIN_PATH",
+            "LUA_INIT",
+            "LUA_PATH",
+            "GCONV_PATH",
+            "PERLLIB",
+            "PERL5DB",
+            "PYTHONUSERBASE",
+            "GEM_PATH",
+            "NODE_PATH",
+            "PHPRC",
+            "PHP_INI_SCAN_DIR",
+            "IFS",
+            "PROMPT_COMMAND",
+            "FPATH",
+        ] {
+            let m = GuestMsg {
+                id: "1".into(),
+                op: GuestOp::Exec {
+                    argv: vec!["/bin/x".into()],
+                    env_refs: vec![format!("plain:{bad_name}")],
+                },
+            };
+            assert!(
+                validate(&m).is_err(),
+                "dangerous env ref {bad_name} must be rejected"
+            );
+        }
+
+        // Count check runs BEFORE inspecting entries so an oversized vector
+        // fails fast with "too many env refs" rather than scanning every entry.
+        let mut many: Vec<String> = (0..65).map(|i| format!("plain:K{i}")).collect();
+        many[0] = "not-even-a-valid-ref".into();
+        let err = validate(&GuestMsg {
+            id: "1".into(),
+            op: GuestOp::Exec {
+                argv: vec!["/bin/x".into()],
+                env_refs: many,
+            },
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("too many env refs"),
+            "count bound must fire before element loop: {err}"
+        );
     }
 
     #[test]
