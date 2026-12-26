@@ -42,3 +42,4 @@ Thumbs.db
 *.profdata
 criterion/
 __pycache__/
+tarpaulin-run-*.json

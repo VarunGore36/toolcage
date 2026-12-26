@@ -4,9 +4,9 @@
 //! All inputs are untrusted; decisions must be deterministic and never panic.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use toolcage_supervisor::Supervisor;
-use toolcage_policy::{Policy, Request, load_yaml};
 use toolcage_approval::{Queue, Verdict};
+use toolcage_policy::Request;
+use toolcage_supervisor::Supervisor;
 
 fn field(data: &[u8], start: usize, len: usize) -> Option<String> {
     let end = (start + len).min(data.len());
@@ -21,20 +21,20 @@ fuzz_target!(|data: &[u8]| {
         Ok(t) => t,
         Err(_) => return,
     };
-    
-    let Ok(policy) = load_yaml(text) else {
+
+    let Ok(policy) = toolcage_policy::load_yaml(text) else {
         return;
     };
-    
+
     // Test supervisor check with various requests
     let dir = std::env::temp_dir().join(format!("tc-fuzz-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let audit_path = dir.join("audit.jsonl");
     let _ = std::fs::remove_file(&audit_path);
-    
+
     let mut sup = Supervisor {
         policy,
-        audit_path: audit_path.clone(),
+        audit_path,
         session: "fuzz".into(),
         tier: toolcage_backend::Tier::Tier0,
         backend: None,
@@ -45,8 +45,12 @@ fuzz_target!(|data: &[u8]| {
         cedar_engine: None,
         approval_queue: Queue::default(),
         approval_queue_path: None,
+        policy_path: None,
+        hot_reload: false,
+        #[cfg(feature = "hot-reload")]
+        policy_watcher: None,
     };
-    
+
     // Test proc.exec check
     let action = field(data, 0, 16).unwrap_or_else(|| "proc.exec".into());
     let host = field(data, 16, 16);
@@ -54,11 +58,13 @@ fuzz_target!(|data: &[u8]| {
     let path = field(data, 40, 24);
     let fs_path = field(data, 64, 24);
     let argv = if data.len() > 88 {
-        Some(vec![field(data, 88, 16).unwrap_or_else(|| "/bin/true".into())])
+        Some(vec![
+            field(data, 88, 16).unwrap_or_else(|| "/bin/true".into())
+        ])
     } else {
         None
     };
-    
+
     let req = Request {
         action,
         host,
@@ -67,14 +73,16 @@ fuzz_target!(|data: &[u8]| {
         fs_path,
         argv,
     };
-    
+
     let _ = sup.check(&req);
-    
+
     // Test approval queue
-    let _ = sup.approval_queue.request("http.request", Some("github"), Some("POST"));
+    let _ = sup
+        .approval_queue
+        .request("http.request", Some("github"), Some("POST"));
     let _ = sup.approval_queue.resolve("appr-1");
     let _ = sup.approval_queue.decide("appr-1", Verdict::Approve);
     let _ = sup.approval_queue.sweep_expired(1000, 60);
-    
+
     let _ = std::fs::remove_dir_all(&dir);
 });

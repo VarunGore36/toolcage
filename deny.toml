@@ -3,19 +3,14 @@
 # in this file with a reason and a review date.
 
 [advisories]
-# Mirrors audit.toml: the unfixable unsafe-libyaml notice (see the rationale
-# there). Vulnerabilities always fail regardless of this list.
+# Mirrors .cargo/audit.toml: every ignored advisory (unmaintained notices or
+# upstream bugs with no fixed release yet) is tracked there with a rationale
+# and a review date. Entries listed here are suppressed by cargo-deny, so keep
+# this list minimal and review every change carefully.
 ignore = [
     "RUSTSEC-2024-0449", # REVIEW BY: 2027-01-01 — policy-v1 replaces serde_yaml
     "RUSTSEC-2026-0620", # REVIEW BY: 2027-01-01 — curve25519-dalek AVX-512 bug, wait for ed25519-dalek 3.1+
     "RUSTSEC-2026-0543", # REVIEW BY: 2027-01-01 — chrono unmaintained, no alternative
-    "RUSTSEC-2025-0134", # REVIEW BY: 2027-01-01 — rustls-pemfile unmaintained, no alternative
-    "RUSTSEC-2026-0346", # REVIEW BY: 2027-01-01 — rustls Debug TLS secrets, wait for upgrade
-    "RUSTSEC-2026-0349", # REVIEW BY: 2027-01-01 — rustls ServerHello downgrade, wait for upgrade
-    "RUSTSEC-2026-0098", # REVIEW BY: 2027-01-01 — rustls name constraints, wait for upgrade
-    "RUSTSEC-2026-0099", # REVIEW BY: 2027-01-01 — rustls wildcard name constraints, wait for upgrade
-    "RUSTSEC-2026-0104", # REVIEW BY: 2027-01-01 — rustls CRL panic, wait for upgrade
-    "RUSTSEC-2026-0382", # REVIEW BY: 2027-01-01 — rustls distrusted intermediates, wait for upgrade
 ]
 
 [licenses]

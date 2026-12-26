@@ -4,8 +4,9 @@
 //! The Cedar engine must handle malformed policies and requests gracefully.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use toolcage_policy::{Policy, Request, load_yaml};
+use toolcage_policy::load_yaml;
 
+#[cfg(feature = "cedar")]
 fn field(data: &[u8], start: usize, len: usize) -> Option<String> {
     let end = (start + len).min(data.len());
     if start >= data.len() {
@@ -23,6 +24,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(policy) = load_yaml(text) else {
         return;
     };
+    let _ = &policy;
     if data.is_empty() {
         return;
     }
@@ -34,7 +36,7 @@ fuzz_target!(|data: &[u8]| {
     // Test Cedar engine if available
     #[cfg(feature = "cedar")]
     {
-        use toolcage_policy::{CedarConfig, CedarEngine};
+        use toolcage_policy::{CedarConfig, CedarEngine, Request};
         let config = CedarConfig {
             policy_files: vec![],
             entities_file: None,

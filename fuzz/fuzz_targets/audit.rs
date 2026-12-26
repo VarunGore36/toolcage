@@ -10,7 +10,7 @@ use toolcage_audit::Event;
 // Fixed Ed25519 pubkey (32 bytes) used to pin checkpoint verification in the
 // fuzz target. Any 32 bytes work as a key; the point is to exercise the
 // verification code path, not to validate a real signature.
-const PUBKEY_HEX: &str = "001122334455666778899aabbccddeeff001122334455666778899aabbccddeeff";
+const PUBKEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 fn temp_log_path() -> PathBuf {
     std::env::temp_dir().join(format!("tc-fuzz-audit-{}.jsonl", std::process::id()))
