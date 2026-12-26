@@ -33,6 +33,10 @@ use std::path::Path;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroize as _;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Rights {
@@ -75,6 +79,12 @@ pub struct Token {
 /// reads a token cannot mint siblings or widen anything (I3).
 #[derive(Clone)]
 pub struct Key([u8; 32]);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl std::fmt::Debug for Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -224,6 +234,23 @@ fn fs_prefix_covers(npp: &str, np: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn is_valid_fs_prefix(p: &str) -> bool {
+    if p.is_empty() || p.contains('\0') {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in p.split('/') {
+        match comp {
+            ".." => return false,
+            "" | "." => {}
+            _ => has_component = true,
+        }
+    }
+    // Reject dot-only strings (".", "./.") that collapse to empty without an
+    // explicit leading '/'.
+    has_component || p.starts_with('/')
+}
+
 fn normalize_fs(p: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for comp in p.split('/') {
@@ -264,6 +291,9 @@ impl Token {
     /// the token in audit and revocation.
     pub fn root(key: &Key, rev_id: &str, rights: Rights) -> anyhow::Result<Self> {
         validate_rev_id(rev_id)?;
+        for p in &rights.fs_prefixes {
+            anyhow::ensure!(is_valid_fs_prefix(p), "invalid fs prefix: {p:?}");
+        }
         let ancestors = Vec::new();
         let tag = hex_lower(
             &mac_for(key, rev_id, &None, &ancestors, &rights)
@@ -315,13 +345,15 @@ impl Token {
             self.ancestors.len() < MAX_CHAIN_DEPTH,
             "delegation depth exceeds {MAX_CHAIN_DEPTH}"
         );
-        // fs: each child prefix must sit under a parent prefix (normalized).
+        // fs: each child prefix must be valid and sit under a valid parent prefix (normalized).
         for p in &narrow.fs_prefixes {
+            anyhow::ensure!(is_valid_fs_prefix(p), "invalid fs prefix: {p:?}");
             let np = normalize_fs(p);
             let ok = self
                 .rights
                 .fs_prefixes
                 .iter()
+                .filter(|pp| is_valid_fs_prefix(pp))
                 .any(|pp| fs_prefix_covers(&normalize_fs(pp), &np));
             anyhow::ensure!(ok, "fs prefix {p} widens parent");
         }
@@ -344,14 +376,15 @@ impl Token {
                 anyhow::ensure!(ps.contains(c), "cred {c} widens parent");
             }
         }
-        anyhow::ensure!(
-            narrow.budget_bytes <= self.rights.budget_bytes,
-            "budget widens parent"
-        );
-        // 0 = no token-level budget (like expires_at = 0 = no expiry), so a
-        // bounded parent must not delegate an unbounded child.
+        // 0 = no token-level budget (like expires_at = 0 = no expiry): an
+        // unbounded parent (0) may narrow to any finite budget (> 0) or stay
+        // unbounded (0), while a bounded parent (!= 0) must not delegate an
+        // unbounded child (0) or a larger budget.
         if self.rights.budget_bytes != 0 {
-            anyhow::ensure!(narrow.budget_bytes != 0, "budget widens parent");
+            anyhow::ensure!(
+                narrow.budget_bytes != 0 && narrow.budget_bytes <= self.rights.budget_bytes,
+                "budget widens parent"
+            );
         }
         if self.rights.expires_at != 0 {
             anyhow::ensure!(
@@ -406,11 +439,15 @@ impl Token {
             return false;
         }
         if let Some(p) = fs_path {
+            if !p.starts_with('/') || p.contains('\0') {
+                return false;
+            }
             let np = normalize_fs(p);
             let ok = self
                 .rights
                 .fs_prefixes
                 .iter()
+                .filter(|pp| is_valid_fs_prefix(pp))
                 .any(|pp| fs_prefix_covers(&normalize_fs(pp), &np));
             if !ok {
                 return false;
@@ -474,35 +511,57 @@ impl RevocationList {
     /// Save the revoked ids and tracked parent links to a JSON file for later
     /// use with --revocation-file.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        use std::io::Write as _;
+
         let data = serde_json::to_string_pretty(self)?;
         // Atomic + 0600 (mirrors the broker store): a crash mid-write must
         // not leave a torn revocation list — load() would refuse it and
         // revocations silently stop being enforced — and the file must never
         // be world-readable, even transiently.
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
+        tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp = std::path::PathBuf::from(tmp);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::io::Write as _;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+
+        let write_res = (|| -> anyhow::Result<()> {
+            let mut f = opts.open(&tmp)?;
             f.write_all(data.as_bytes())?;
             f.sync_all()?;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        #[cfg(not(unix))]
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(data.as_bytes())?;
-            f.sync_all()?;
+
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        std::fs::rename(&tmp, path)?;
+
+        if let Some(parent) = path.parent() {
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = std::fs::File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -529,14 +588,31 @@ impl RevocationList {
 impl RevocationList {
     pub fn track(&mut self, t: &Token) {
         if let Some(p) = &t.parent {
-            self.parent_of.insert(t.rev_id.clone(), p.clone());
+            self.parent_of
+                .entry(t.rev_id.clone())
+                .or_insert_with(|| p.clone());
         }
         for pair in t.ancestors.windows(2) {
-            self.parent_of.insert(pair[1].clone(), pair[0].clone());
+            self.parent_of
+                .entry(pair[1].clone())
+                .or_insert_with(|| pair[0].clone());
         }
     }
+
+    /// Verify `t`'s MAC tag under `key` before recording its lineage links.
+    pub fn track_verified(&mut self, key: &Key, t: &Token) -> bool {
+        if !t.verify_tag(key) {
+            return false;
+        }
+        self.track(t);
+        true
+    }
+
     pub fn revoke(&mut self, rev_id: &str) {
-        self.revoked.insert(rev_id.to_string());
+        let trimmed = rev_id.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            self.revoked.insert(trimmed.to_string());
+        }
     }
 
     // Hierarchical `/` prefix match: revoking "org/team-a" revokes
@@ -1433,4 +1509,252 @@ fn tag_tampering_fail_closed() {
         !tok.allows(&key, Some("/workspace/file"), None, None, None),
         "tampered tag must fail closed"
     );
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn test_key() -> Key {
+        Key::from_bytes([11u8; 32])
+    }
+
+    #[test]
+    fn cap01_unbounded_parent_budget_can_narrow_to_finite() {
+        let k = test_key();
+        let root = Token::root(
+            &k,
+            "r0",
+            Rights {
+                fs_prefixes: vec!["/workspace".into()],
+                net_hosts: vec![],
+                methods: vec![],
+                cred_use: vec![],
+                budget_bytes: 0, // unbounded
+                expires_at: 0,
+            },
+        )
+        .unwrap();
+
+        let child = root
+            .attenuate(
+                &k,
+                "r1",
+                Rights {
+                    fs_prefixes: vec!["/workspace".into()],
+                    net_hosts: vec![],
+                    methods: vec![],
+                    cred_use: vec![],
+                    budget_bytes: 4096,
+                    expires_at: 0,
+                },
+            )
+            .expect("unbounded parent (0) must narrow to finite budget");
+        assert_eq!(child.rights.budget_bytes, 4096);
+
+        // Bounded child cannot widen back to unbounded (0) or higher budget.
+        assert!(child
+            .attenuate(
+                &k,
+                "r2",
+                Rights {
+                    budget_bytes: 0,
+                    ..child.rights.clone()
+                },
+            )
+            .is_err());
+        assert!(child
+            .attenuate(
+                &k,
+                "r3",
+                Rights {
+                    budget_bytes: 4097,
+                    ..child.rights.clone()
+                },
+            )
+            .is_err());
+        assert!(child
+            .attenuate(
+                &k,
+                "r4",
+                Rights {
+                    budget_bytes: 2048,
+                    ..child.rights.clone()
+                },
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn cap02_fs_prefix_and_path_validation() {
+        let k = test_key();
+        // Invalid prefixes rejected at root mint
+        for bad in ["", ".", "./.", "..", "/workspace/..", "/workspace\0x"] {
+            assert!(
+                Token::root(
+                    &k,
+                    "r0",
+                    Rights {
+                        fs_prefixes: vec![bad.into()],
+                        ..Rights::default()
+                    },
+                )
+                .is_err(),
+                "prefix {bad:?} must be rejected at root"
+            );
+        }
+        // Valid prefixes accepted (including relative workspace prefixes and "/")
+        for good in ["/", "/workspace", "workspace", "workspace/narrow"] {
+            assert!(
+                Token::root(
+                    &k,
+                    "r0",
+                    Rights {
+                        fs_prefixes: vec![good.into()],
+                        ..Rights::default()
+                    },
+                )
+                .is_ok(),
+                "prefix {good:?} must be accepted"
+            );
+        }
+
+        // Invalid child prefixes rejected at attenuate
+        let root = Token::root(
+            &k,
+            "r0",
+            Rights {
+                fs_prefixes: vec!["/".into()],
+                ..Rights::default()
+            },
+        )
+        .unwrap();
+        for bad in ["", ".", "./.", "..", "/workspace\0x"] {
+            assert!(
+                root.attenuate(
+                    &k,
+                    "r1",
+                    Rights {
+                        fs_prefixes: vec![bad.into()],
+                        ..Rights::default()
+                    },
+                )
+                .is_err(),
+                "prefix {bad:?} must be rejected at attenuate"
+            );
+        }
+
+        // Relative or NUL fs_path rejected in allows_at
+        let ws = Token::root(
+            &k,
+            "ws",
+            Rights {
+                fs_prefixes: vec!["/workspace".into()],
+                ..Rights::default()
+            },
+        )
+        .unwrap();
+        assert!(!ws.allows_at(&k, Some("workspace/f"), None, None, None, 100));
+        assert!(!ws.allows_at(&k, Some(""), None, None, None, 100));
+        assert!(!ws.allows_at(&k, Some("/workspace/f\0x"), None, None, None, 100));
+        assert!(ws.allows_at(&k, Some("/workspace/f"), None, None, None, 100));
+
+        // Hand-crafted signed token with empty/dot prefix still grants nothing in allows_at
+        let mut bad_tok = Token {
+            rev_id: "bad".into(),
+            parent: None,
+            ancestors: vec![],
+            rights: Rights {
+                fs_prefixes: vec!["".into(), ".".into()],
+                ..Rights::default()
+            },
+            tag: String::new(),
+        };
+        bad_tok.sign_for_tests(&k);
+        assert!(!bad_tok.allows_at(&k, Some("/etc/passwd"), None, None, None, 100));
+    }
+
+    #[test]
+    fn cap03_track_first_writer_wins_track_verified_and_trailing_slash_revoke() {
+        let k = test_key();
+        let other = Key::from_bytes([12u8; 32]);
+        let r = Token::root(&k, "r0", Rights::default()).unwrap();
+        let c = r.attenuate(&k, "c1", Rights::default()).unwrap();
+
+        // track_verified rejects wrong-key token and accepts valid token
+        let mut rl = RevocationList::default();
+        assert!(!rl.track_verified(&other, &c));
+        assert!(rl.parent_of.is_empty());
+        assert!(rl.track_verified(&k, &c));
+        assert_eq!(rl.parent_of.get("c1").map(String::as_str), Some("r0"));
+
+        // First-writer wins: a spoofed token cannot overwrite c1 -> r0
+        let spoof = Token {
+            rev_id: "c1".into(),
+            parent: Some("fake-unrevoked".into()),
+            ancestors: vec![],
+            rights: Rights::default(),
+            tag: String::new(),
+        };
+        rl.track(&spoof);
+        assert_eq!(rl.parent_of.get("c1").map(String::as_str), Some("r0"));
+
+        // Trailing slash stripped in revoke()
+        rl.revoke("org/team-a/");
+        let leaf = Token {
+            rev_id: "org/team-a/sess-1".into(),
+            parent: None,
+            ancestors: vec![],
+            rights: Rights::default(),
+            tag: String::new(),
+        };
+        assert!(rl.is_revoked(&leaf));
+    }
+
+    #[test]
+    fn cap04_cap05_key_drop_and_atomic_save() {
+        // Verify Key implements Drop (zeroizes on drop)
+        let k = Key::from_bytes([0xaa; 32]);
+        assert!(std::mem::needs_drop::<Key>());
+        drop(k);
+
+        let dir = std::env::temp_dir().join(format!("tc-cap05-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rev.json");
+
+        let mut rl = RevocationList::default();
+        rl.revoke("root-a/");
+        rl.save(&path).unwrap();
+        // Save a second time to verify unique temp paths don't collide
+        rl.revoke("root-b");
+        rl.save(&path).unwrap();
+
+        let loaded = RevocationList::load(&path).unwrap();
+        let tok_a = Token {
+            rev_id: "root-a/child".into(),
+            parent: None,
+            ancestors: vec![],
+            rights: Rights::default(),
+            tag: String::new(),
+        };
+        let tok_b = Token {
+            rev_id: "root-b".into(),
+            parent: None,
+            ancestors: vec![],
+            rights: Rights::default(),
+            tag: String::new(),
+        };
+        assert!(loaded.is_revoked(&tok_a));
+        assert!(loaded.is_revoked(&tok_b));
+
+        // No leftover temp files
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["rev.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -30,8 +30,11 @@ pub mod cedar;
 pub use cedar::{load_cedar_policies, policy_to_cedar, CedarConfig, CedarEngine};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub tool: String,
+    #[serde(default)]
+    pub version: u32,
     #[serde(default = "default_tier")]
     pub min_isolation: String,
     #[serde(default)]
@@ -56,6 +59,7 @@ pub struct Policy {
 /// closes the class: when `allowlist` is non-empty, ONLY those binaries may
 /// run, whatever else argv looks like.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecPolicy {
     /// Binaries permitted to run, matched on the argv[0] basename with version
     /// tolerance (`python3.12` matches `python3`). Empty = no allowlist
@@ -67,6 +71,7 @@ pub struct ExecPolicy {
 /// Resource bounds (M2 damage bound). Zero means "no bound set" for that axis
 /// except egress_bytes, which callers treat as unlimited when 0 for back-compat.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     #[serde(default)]
     pub cpu_seconds: u64,
@@ -83,12 +88,14 @@ fn default_tier() -> String {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FsPolicy {
     #[serde(default)]
     pub mounts: Vec<Mount>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Mount {
     pub path: String,
     pub mode: String,
@@ -97,6 +104,7 @@ pub struct Mount {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetPolicy {
     #[serde(default = "default_mode")]
     pub mode: String,
@@ -121,6 +129,7 @@ fn default_mode() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostRule {
     #[serde(default)]
     pub host: Option<String>,
@@ -133,18 +142,21 @@ pub struct HostRule {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredRule {
     pub name: String,
     pub use_with: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalPolicy {
     #[serde(default)]
     pub require_for: Vec<std::collections::HashMap<String, ApprovalSpec>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalSpec {
     #[serde(default)]
     pub methods: Vec<String>,
@@ -181,10 +193,20 @@ fn mount_allows_write(mode: &str) -> bool {
 
 pub fn load_yaml(s: &str) -> anyhow::Result<Policy> {
     let p: Policy = serde_yaml::from_str(s)?;
+    anyhow::ensure!(
+        p.version == 0,
+        "unsupported policy version {} (want 0)",
+        p.version
+    );
     // Unknown `mode` spellings must fail closed at load, not degrade into
     // whatever the runtime happens to do with the string (a writable "readonly"
     // mount, a silently ignored net mode).
     for m in &p.fs.mounts {
+        anyhow::ensure!(
+            m.path.starts_with('/') && !m.path.contains('\0'),
+            "mount path must be absolute: {:?}",
+            m.path
+        );
         anyhow::ensure!(
             m.mode.eq_ignore_ascii_case("ro") || m.mode.eq_ignore_ascii_case("rw"),
             "unknown fs mount mode {:?} on {} (want ro or rw)",
@@ -203,11 +225,11 @@ pub fn load_yaml(s: &str) -> anyhow::Result<Policy> {
 impl Policy {
     /// Approval gate from policy file: require_for entries (timeout = deny).
     ///
-    /// Fail closed on unknown: an absent/empty method or host is UNKNOWN, not
-    /// "matches nothing". decide() used to default a missing method to GET
-    /// while this gate saw "" and passed — a method-less request sailed past
-    /// every gate written for GET. Unknown values must not escape a
-    /// method/host-constrained gate.
+    /// Fail closed on unknown: an absent/empty/whitespace-only method or host
+    /// is UNKNOWN, not "matches nothing". decide() used to default a missing
+    /// method to GET while this gate saw "" and passed — a method-less request
+    /// sailed past every gate written for GET. Unknown values must not escape
+    /// a method/host-constrained gate.
     pub fn needs_approval(&self, action: &str, method: Option<&str>, host: Option<&str>) -> bool {
         for entry in &self.approval.require_for {
             for (act, spec) in entry {
@@ -215,20 +237,20 @@ impl Policy {
                     continue;
                 }
                 if !spec.methods.is_empty() {
-                    let m = method.unwrap_or("");
-                    // Fail closed on unknown: an absent/empty method is
-                    // UNKNOWN, not "matches nothing" — it could be the gated
-                    // method, so the gate must fire. (5135ab7 inverted this
-                    // predicate into fail-open with a message claiming the
-                    // opposite; the approval crate carries the full history
-                    // note.)
+                    let m = method.unwrap_or("").trim();
+                    // Fail closed on unknown: an absent/empty/whitespace-only
+                    // method is UNKNOWN, not "matches nothing" — it could be
+                    // the gated method, so the gate must fire. (5135ab7
+                    // inverted this predicate into fail-open with a message
+                    // claiming the opposite; the approval crate carries the
+                    // full history note.)
                     if !m.is_empty() && !spec.methods.iter().any(|x| x.eq_ignore_ascii_case(m)) {
                         continue;
                     }
                 }
                 if !spec.hosts.is_empty() {
-                    let h = host.unwrap_or("");
-                    if !h.is_empty() && !spec.hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                    let h = host.unwrap_or("").trim();
+                    if !h.is_empty() && !self.host_matches_approval_list(h, &spec.hosts) {
                         continue;
                     }
                 }
@@ -236,6 +258,23 @@ impl Policy {
             }
         }
         false
+    }
+
+    fn host_matches_approval_list(&self, h: &str, spec_hosts: &[String]) -> bool {
+        if spec_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+            return true;
+        }
+        // Also match via paired (rule.host, rule.alias) in net.hosts so a gate
+        // written for an alias still fires when addressed by real host, and
+        // vice versa.
+        self.net.hosts.iter().any(|rule| {
+            let (Some(rh), Some(ra)) = (rule.host.as_deref(), rule.alias.as_deref()) else {
+                return false;
+            };
+            (rh.eq_ignore_ascii_case(h) && spec_hosts.iter().any(|x| x.eq_ignore_ascii_case(ra)))
+                || (ra.eq_ignore_ascii_case(h)
+                    && spec_hosts.iter().any(|x| x.eq_ignore_ascii_case(rh)))
+        })
     }
 }
 
@@ -284,6 +323,138 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &[u8]) -> bool {
             .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+fn is_forbidden_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local() || v4.octets() == [100, 100, 100, 200]
+}
+
+fn parse_inet_aton_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.starts_with('0') && part.len() > 1 {
+        let oct = &part[1..];
+        if !oct.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        return u32::from_str_radix(oct, 8).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+fn parse_inet_aton_v4(s: &str) -> Option<std::net::Ipv4Addr> {
+    let mut parts = [0u32; 4];
+    let mut count = 0usize;
+    for seg in s.split('.') {
+        if count == 4 {
+            return None;
+        }
+        parts[count] = parse_inet_aton_part(seg)?;
+        count += 1;
+    }
+    let ip_u32 = match count {
+        1 => parts[0],
+        2 => {
+            if parts[0] > 0xff || parts[1] > 0x00ff_ffff {
+                return None;
+            }
+            (parts[0] << 24) | parts[1]
+        }
+        3 => {
+            if parts[0] > 0xff || parts[1] > 0xff || parts[2] > 0xffff {
+                return None;
+            }
+            (parts[0] << 24) | (parts[1] << 16) | parts[2]
+        }
+        4 => {
+            if parts[0] > 0xff || parts[1] > 0xff || parts[2] > 0xff || parts[3] > 0xff {
+                return None;
+            }
+            (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(ip_u32))
+}
+
+/// Returns true if `h` refers to a cloud metadata endpoint or link-local IP
+/// (covering canonical, bracketed, port-qualified, URL-prefixed, IPv6,
+/// IPv4-mapped IPv6, and non-canonical numeric `inet_aton` hex/octal/integer
+/// encodings).
+pub fn is_forbidden_metadata_host(h: &str) -> bool {
+    if contains_ignore_ascii_case(h, b"169.254.169.254")
+        || contains_ignore_ascii_case(h, b"metadata")
+        || contains_ignore_ascii_case(h, b"instance-data")
+        || contains_ignore_ascii_case(h, b"100.100.100.200")
+    {
+        return true;
+    }
+
+    let mut s = h.trim();
+    if s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        s = &s[7..];
+    } else if s
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        s = &s[8..];
+    }
+    s = s.split('/').next().unwrap_or(s);
+    s = s.rsplit('@').next().unwrap_or(s);
+
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            s = &rest[..end];
+        } else {
+            return false;
+        }
+    } else if let Some((host_part, _port)) = s.rsplit_once(':').filter(|(hp, _)| !hp.contains(':'))
+    {
+        s = host_part;
+    }
+
+    let s = s.trim_end_matches('.');
+    let ip_candidate = s.split('%').next().unwrap_or(s);
+
+    if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4) {
+                    return true;
+                }
+                let segs = v6.segments();
+                if (segs[0] & 0xffc0) == 0xfe80 {
+                    return true;
+                }
+                if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                    return true;
+                }
+                if segs[..6] == [0, 0, 0, 0, 0, 0]
+                    && is_forbidden_ipv4(std::net::Ipv4Addr::from(
+                        ((segs[6] as u32) << 16) | (segs[7] as u32),
+                    ))
+                {
+                    return true;
+                }
+                false
+            }
+        };
+    }
+
+    parse_inet_aton_v4(ip_candidate).is_some_and(is_forbidden_ipv4)
+}
+
 /// RFC 7230 token: the only shape allowed in a request method. Anything else
 /// (space, CR/LF, NUL) would let the guest restructure the request line that
 /// the proxy later writes verbatim.
@@ -307,14 +478,15 @@ pub fn method_is_token(m: &str) -> bool {
 ///
 /// A clean target is already canonical, so prefix matching on it is sound.
 pub fn request_target_is_clean(p: &str) -> bool {
-    if !p.starts_with('/') {
+    if !p.starts_with('/') || p.starts_with("//") {
         return false;
     }
     // The whole target is written into the request line, so nothing that could
-    // end it early (or split a header off it) may appear anywhere in it.
+    // end it early (or split a header off it) may appear anywhere in it, nor
+    // non-ASCII bytes or fragments (`#`).
     if !p
         .bytes()
-        .all(|b| b > 0x20 && b != 0x7f && b != b'\\' && b != b'"' && b != b'<')
+        .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'\\' | b'"' | b'<' | b'#'))
     {
         return false;
     }
@@ -329,7 +501,10 @@ pub fn request_target_is_clean(p: &str) -> bool {
     }) {
         return false;
     }
-    path.split('/').all(|seg| seg != "." && seg != "..")
+    path.split('/').all(|seg| {
+        let base = seg.split(';').next().unwrap_or(seg);
+        base != "." && base != ".."
+    })
 }
 
 /// Shell binaries whose `-c`-style flag executes an arbitrary command string.
@@ -337,15 +512,15 @@ pub fn request_target_is_clean(p: &str) -> bool {
 /// in a later milestone. Until then, deny these plus any inline-code flag,
 /// wherever they appear in argv (argv[0] or reached via `env sh -c`).
 const SHELL_BINS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "busybox",
+    "sh", "bash", "dash", "zsh", "fish", "ksh", "tcsh", "csh", "ash", "rbash", "mksh", "busybox",
 ];
 
 /// Interpreters and the flags that feed them an inline code string. Several
 /// spellings matter: `-c`/`-C` for python, `-e`/`-E` for perl/ruby/node/lua,
-/// `-p`/`--eval`/`--print` for node, `-r`/`-R` for php. The old single
-/// lowercase spelling let `perl -E`, `node -p` and `php -R` through — all of
-/// which execute arbitrary code exactly like the denied forms. Binaries are
-/// matched with version tolerance (`python3.12`, `perl5`).
+/// `-p`/`--eval`/`--print` for node/nodejs, `-r`/`-R`/`-B`/`-E` for php. The
+/// old single lowercase spelling let `perl -E`, `node -p` and `php -R` through
+/// — all of which execute arbitrary code exactly like the denied forms.
+/// Binaries are matched with version tolerance (`python3.12`, `perl5`).
 fn interpreter_flags(bin: &str) -> &'static [&'static str] {
     const NONE: &[&str] = &[];
     let known: &[(&str, &[&str])] = &[
@@ -357,8 +532,10 @@ fn interpreter_flags(bin: &str) -> &'static [&'static str] {
         ("perl", &["-e", "-E", "-x"]),
         ("ruby", &["-e", "-E", "-x"]),
         ("node", &["-e", "-E", "-p", "-P", "--eval", "--print"]),
+        ("nodejs", &["-e", "-E", "-p", "-P", "--eval", "--print"]),
         ("lua", &["-e", "-E"]),
-        ("php", &["-r", "-R"]),
+        ("luajit", &["-e", "-E"]),
+        ("php", &["-r", "-R", "-B", "-E"]),
     ];
     known
         .iter()
@@ -381,11 +558,22 @@ fn bin_matches(name: &str, known: &str) -> bool {
         })
 }
 
-/// True for shell short-flag args that run an inline command string:
-/// `-c`, `-lc`, `-cic`, etc. Single-dash flags only (not `--long`).
+/// True for shell flag args that run an inline command string or read commands
+/// from stdin: `-c`, `-lc`, `-cic`, `-C` (fish), `-s` (`bash -s`), `--command`,
+/// `--init-command`, etc.
 fn shell_inline_flag(a: &str) -> bool {
+    if a == "--command"
+        || a.starts_with("--command=")
+        || a == "--init-command"
+        || a.starts_with("--init-command=")
+    {
+        return true;
+    }
     let b = a.as_bytes();
-    b.len() >= 2 && b[0] == b'-' && b[1] != b'-' && a.contains('c')
+    b.len() >= 2
+        && b[0] == b'-'
+        && b[1] != b'-'
+        && b[1..].iter().any(|&c| matches!(c, b'c' | b'C' | b's'))
 }
 
 /// True when `arg` supplies an inline-code flag from `flags`: a direct or
@@ -441,9 +629,11 @@ fn exec_inline_denial(argv: &[String]) -> Option<&'static str> {
             bin_matches(name, "env")
         });
     if env_here
-        && rest
-            .iter()
-            .any(|a| a == "-S" || a.starts_with("-S") || a.starts_with("--split-string"))
+        && rest.iter().any(|a| {
+            let b = a.as_bytes();
+            (b.len() >= 2 && b[0] == b'-' && b[1] != b'-' && b[1..].contains(&b'S'))
+                || a.starts_with("--split-string")
+        })
     {
         return Some("env split-string (-S) runs an inline command line; use argv arrays");
     }
@@ -456,6 +646,9 @@ fn exec_inline_denial(argv: &[String]) -> Option<&'static str> {
             let name = a.rsplit('/').next().unwrap_or(a);
             SHELL_BINS.iter().any(|s| bin_matches(name, s))
         });
+    if shell_here && rest.is_empty() {
+        return Some("bare shell invocation is not allowed; use argv arrays");
+    }
     if shell_here && rest.iter().any(|a| shell_inline_flag(a)) {
         return Some("shell -c is not allowed; use argv arrays");
     }
@@ -482,7 +675,7 @@ fn exec_inline_denial(argv: &[String]) -> Option<&'static str> {
     // preserve, so the family is denied outright (version-tolerant:
     // gawk-5.1 matches gawk). Not a shell and not in interpreter_flags,
     // so nothing else fires for it.
-    const AWK_BINS: &[&str] = &["awk", "gawk", "mawk"];
+    const AWK_BINS: &[&str] = &["awk", "gawk", "mawk", "nawk"];
     let awk_here = AWK_BINS.iter().any(|s| bin_matches(bin, s))
         || rest.iter().any(|a| {
             let name = a.rsplit('/').next().unwrap_or(a);
@@ -555,16 +748,9 @@ pub fn decide(policy: &Policy, req: &Request) -> Decision {
         reason: reason.into(),
     };
     // Global forbid: cloud metadata / link-local, always denied.
-    // Covers common forms so a string variant can't slip past (I1).
-    if let Some(h) = &req.host {
-        if contains_ignore_ascii_case(h, b"169.254.169.254")
-            || contains_ignore_ascii_case(h, b"metadata")
-            || contains_ignore_ascii_case(h, b"instance-data")
-            || contains_ignore_ascii_case(h, b"100.100.100.200")
-            || contains_ignore_ascii_case(h, b"metadata.google.internal")
-        {
-            return deny("forbid:metadata", "metadata address is never reachable");
-        }
+    // Covers canonical, IPv6, IPv4-mapped, and non-canonical numeric forms (I1).
+    if req.host.as_deref().is_some_and(is_forbidden_metadata_host) {
+        return deny("forbid:metadata", "metadata address is never reachable");
     }
 
     // Egress limit validation: when egress bounds are set, they must be
@@ -580,6 +766,9 @@ pub fn decide(policy: &Policy, req: &Request) -> Decision {
     }
     match req.action.as_str() {
         "net.connect" | "http.request" => {
+            if !policy.net.mode.eq_ignore_ascii_case("allowlist") {
+                return deny("net:deny-mode", "network mode denies all egress");
+            }
             // An HTTP request with no method authorizes nothing. The old code
             // defaulted an absent method to "GET" here, so a method-less
             // request acquired every `methods: [GET]` rule's privileges while
@@ -604,6 +793,7 @@ pub fn decide(policy: &Policy, req: &Request) -> Decision {
                     "malformed or ambiguous request target",
                 );
             }
+            let path_only = path.split('?').next().unwrap_or(path);
             for h in &policy.net.hosts {
                 // A rule matches if EITHER host or alias equals the request host.
                 let rule_match = h
@@ -619,7 +809,7 @@ pub fn decide(policy: &Policy, req: &Request) -> Decision {
                     {
                         continue;
                     }
-                    if !h.paths.is_empty() && !h.paths.iter().any(|p| path_match(p, path)) {
+                    if !h.paths.is_empty() && !h.paths.iter().any(|p| path_match(p, path_only)) {
                         continue;
                     }
                     let host_lower = host.to_ascii_lowercase();
@@ -633,7 +823,10 @@ pub fn decide(policy: &Policy, req: &Request) -> Decision {
             deny("net:deny-default", "host not in allowlist")
         }
         "fs.read" | "fs.write" => {
-            let raw = req.fs_path.as_deref().unwrap_or("/");
+            let raw = match req.fs_path.as_deref() {
+                Some(p) if p.starts_with('/') && !p.contains('\0') => p,
+                _ => return deny("fs:deny-invalid-path", "fs_path must be an absolute path"),
+            };
             let canon = canonical_path(raw);
             // Every mount covering the path has a say, not just the first one
             // that matches: with overlapping mounts the first-match rule let a
@@ -644,8 +837,12 @@ pub fn decide(policy: &Policy, req: &Request) -> Decision {
             let mut covered: Option<String> = None;
             let mut write_denied_by: Option<String> = None;
             for m in &policy.fs.mounts {
+                if !m.path.starts_with('/') || m.path.contains('\0') {
+                    continue;
+                }
                 let mount = canonical_path(&m.path);
-                if canon == mount
+                if mount == "/"
+                    || canon == mount
                     || canon
                         .strip_prefix(&mount)
                         .is_some_and(|rest| rest.starts_with('/'))
@@ -1599,4 +1796,317 @@ fn exec_policy_single_binary() {
     pol.exec.allowlist = vec!["echo".to_string()];
     assert_eq!(pol.exec.allowlist.len(), 1);
     assert_eq!(pol.exec.allowlist[0], "echo");
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn http_req(host: &str, method: &str, path: &str) -> Request {
+        Request {
+            action: "http.request".into(),
+            host: Some(host.into()),
+            method: Some(method.into()),
+            path: Some(path.into()),
+            fs_path: None,
+            argv: None,
+        }
+    }
+
+    fn fs_req(action: &str, fs_path: Option<&str>) -> Request {
+        Request {
+            action: action.into(),
+            host: None,
+            method: None,
+            path: None,
+            fs_path: fs_path.map(str::to_string),
+            argv: None,
+        }
+    }
+
+    #[test]
+    fn pol01_net_mode_deny_blocks_even_listed_hosts() {
+        let p = load_yaml(
+            r#"
+tool: t
+version: 0
+net:
+  mode: deny
+  hosts:
+    - host: example.com
+      methods: [GET]
+"#,
+        )
+        .unwrap();
+        let d = decide(&p, &http_req("example.com", "GET", "/"));
+        assert!(!d.allow);
+        assert_eq!(d.rule_ids, vec!["net:deny-mode".to_string()]);
+
+        let d_conn = decide(
+            &p,
+            &Request {
+                action: "net.connect".into(),
+                host: Some("example.com".into()),
+                method: None,
+                path: Some("/".into()),
+                fs_path: None,
+                argv: None,
+            },
+        );
+        assert!(!d_conn.allow);
+        assert_eq!(d_conn.rule_ids, vec!["net:deny-mode".to_string()]);
+    }
+
+    #[test]
+    fn pol02_pol03_fs_path_validation_and_root_mount() {
+        let p = load_yaml(
+            r#"
+tool: t
+version: 0
+fs:
+  mounts:
+    - path: /
+      mode: ro
+    - path: /workspace
+      mode: rw
+"#,
+        )
+        .unwrap();
+        // Absent, empty, relative, or NUL fs_path must be denied.
+        for bad in [None, Some(""), Some("workspace/a"), Some("/workspace/a\0b")] {
+            let d = decide(&p, &fs_req("fs.read", bad));
+            assert!(!d.allow, "bad fs_path {bad:?} must be denied");
+            assert_eq!(d.rule_ids, vec!["fs:deny-invalid-path".to_string()]);
+        }
+        // Root "/" mount must match any subpath for reads...
+        assert!(decide(&p, &fs_req("fs.read", Some("/etc/hosts"))).allow);
+        assert!(decide(&p, &fs_req("fs.read", Some("/"))).allow);
+        // ...and an ro "/" mount must govern overlapping rw child mounts on writes.
+        let w = decide(&p, &fs_req("fs.write", Some("/workspace/file")));
+        assert!(!w.allow, "ro root mount must deny writes on child rw mount");
+        assert_eq!(w.rule_ids, vec!["fs:deny-ro".to_string()]);
+    }
+
+    #[test]
+    fn pol04_forbidden_metadata_hosts() {
+        for forbidden in [
+            "169.254.169.254",
+            "169.254.169.254:80",
+            "169.254.169.254.",
+            "http://169.254.169.254/latest",
+            "https://169.254.169.254:443",
+            "169.254.0.1",
+            "100.100.100.200",
+            "0144.0144.0144.0310",
+            "1684301000",
+            "2852039166",
+            "0xa9fea9fe",
+            "0XA9FEA9FE:80",
+            "025177524776",
+            "0251.0376.0251.0376",
+            "0xa9.0xfe.0xa9.0xfe",
+            "169.254.43518",
+            "169.16689662",
+            "::ffff:169.254.169.254",
+            "::ffff:a9fe:a9fe",
+            "[::ffff:a9fe:a9fe]:80",
+            "[::ffff:6464:64c8]",
+            "fe80::1",
+            "[fe80::1]:80",
+            "[fe80::1%eth0]:80",
+            "fd00:ec2::254",
+            "[fd00:ec2::254]:80",
+            "http://[fd00:ec2::254]/latest",
+            "metadata.google.internal",
+            "METADATA",
+            "instance-data",
+        ] {
+            assert!(
+                is_forbidden_metadata_host(forbidden),
+                "{forbidden:?} must be forbidden"
+            );
+        }
+        for allowed in [
+            "registry.npmjs.org",
+            "github",
+            "8.8.8.8",
+            "127.0.0.1",
+            "::1",
+            "[2001:db8::1]:443",
+            "169.255.0.1",
+            "100.100.100.201",
+        ] {
+            assert!(
+                !is_forbidden_metadata_host(allowed),
+                "{allowed:?} must not be forbidden"
+            );
+        }
+    }
+
+    #[test]
+    fn pol05_exec_inline_denial_hardening() {
+        let denied = |argv: &[&str]| {
+            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            exec_inline_denial(&owned).is_some()
+        };
+        // Bundled env -S
+        assert!(denied(&["env", "-iS", "sh -c id"]));
+        // Additional shells
+        assert!(denied(&["ash", "-c", "id"]));
+        assert!(denied(&["rbash", "-c", "id"]));
+        assert!(denied(&["mksh", "-c", "id"]));
+        // Shell inline flags: -C (fish), -s (stdin), --command, --init-command
+        assert!(denied(&["fish", "-C", "id"]));
+        assert!(denied(&["bash", "-s"]));
+        assert!(denied(&["bash", "-is"]));
+        assert!(denied(&["fish", "--command", "id"]));
+        assert!(denied(&["fish", "--command=id"]));
+        assert!(denied(&["fish", "--init-command=id"]));
+        // Bare zero-arg shells
+        assert!(denied(&["bash"]));
+        assert!(denied(&["/bin/sh"]));
+        assert!(denied(&["rbash"]));
+        assert!(denied(&["busybox"]));
+        // nawk
+        assert!(denied(&["nawk", "{print}"]));
+        // Additional interpreters / php flags
+        assert!(denied(&["php", "-B", "echo 1;"]));
+        assert!(denied(&["php", "-E", "echo 1;"]));
+        assert!(denied(&["nodejs", "-e", "1"]));
+        assert!(denied(&["nodejs", "--eval=1"]));
+        assert!(denied(&["luajit", "-e", "print(1)"]));
+        // Non-regression: bash with harmless flag stays allowed
+        assert!(!denied(&["bash", "--noprofile"]));
+        assert!(!denied(&["bash", "-x"]));
+    }
+
+    #[test]
+    fn pol06_approval_trims_whitespace_and_pairs_host_alias() {
+        let p = load_yaml(
+            r#"
+tool: t
+version: 0
+net:
+  mode: allowlist
+  hosts:
+    - host: api.github.com
+      alias: github
+      methods: [GET, POST]
+approval:
+  require_for:
+    - http.request: { methods: [POST], hosts: [github] }
+"#,
+        )
+        .unwrap();
+        // Whitespace-only method/host fails closed as unknown.
+        assert!(p.needs_approval("http.request", Some("   "), Some("github")));
+        assert!(p.needs_approval("http.request", Some("POST"), Some(" \t ")));
+        // Trimmed matching works.
+        assert!(p.needs_approval("http.request", Some(" post "), Some(" github ")));
+        assert!(!p.needs_approval("http.request", Some(" GET "), Some(" github ")));
+        // Paired host <-> alias: addressing api.github.com hits the github gate.
+        assert!(p.needs_approval("http.request", Some("POST"), Some("api.github.com")));
+        assert!(p.needs_approval("http.request", Some("POST"), Some("API.GITHUB.COM")));
+        assert!(!p.needs_approval("http.request", Some("POST"), Some("evil.example.com")));
+
+        // Reverse direction: gate names real host, request uses alias.
+        let p_rev = load_yaml(
+            r#"
+tool: t
+version: 0
+net:
+  mode: allowlist
+  hosts:
+    - host: api.github.com
+      alias: github
+approval:
+  require_for:
+    - http.request: { methods: [POST], hosts: [api.github.com] }
+"#,
+        )
+        .unwrap();
+        assert!(p_rev.needs_approval("http.request", Some("POST"), Some("github")));
+    }
+
+    #[test]
+    fn pol07_version_unknown_fields_and_relative_mounts_rejected() {
+        // Unsupported version fails at load.
+        assert!(load_yaml("tool: t\nversion: 1\n").is_err());
+        // Unknown fields fail at load (deny_unknown_fields).
+        assert!(load_yaml("tool: t\nversion: 0\nunknown_key: 123\n").is_err());
+        assert!(load_yaml("tool: t\nversion: 0\nnet:\n  mode: deny\n  extra: 1\n").is_err());
+        assert!(load_yaml("tool: t\nversion: 0\nlimits:\n  bogus: 1\n").is_err());
+        // Relative or NUL mount paths fail at load.
+        let rel_mount =
+            "tool: t\nversion: 0\nfs:\n  mounts:\n    - path: workspace\n      mode: ro\n";
+        assert!(load_yaml(rel_mount).is_err());
+        let nul_mount =
+            "tool: t\nversion: 0\nfs:\n  mounts:\n    - path: \"/a\\0b\"\n      mode: ro\n";
+        assert!(load_yaml(nul_mount).is_err());
+        // Official schema still parses cleanly.
+        let schema = load_yaml(include_str!("../../../schemas/policy-v0.yaml")).unwrap();
+        assert_eq!(schema.version, 0);
+    }
+
+    #[test]
+    fn pol08_request_target_hygiene_and_query_stripping() {
+        for bad in [
+            "//evil.com/repos/acme/app",
+            "/repos/acme/app/x#frag",
+            "/repos/acme/app/\u{0080}",
+            "/repos/acme/app/..;param/evil",
+            "/repos/acme/app/.;x/y",
+        ] {
+            assert!(
+                !request_target_is_clean(bad),
+                "{bad:?} must fail request_target_is_clean"
+            );
+        }
+        let p = load_yaml(
+            r#"
+tool: t
+version: 0
+net:
+  mode: allowlist
+  hosts:
+    - host: api.example.com
+      methods: [GET]
+      paths: ["/v1/items", "/repos/acme/app/**"]
+"#,
+        )
+        .unwrap();
+        // Query string stripped before path_match (exact and /** prefix).
+        assert!(
+            decide(
+                &p,
+                &http_req("api.example.com", "GET", "/v1/items?limit=10")
+            )
+            .allow
+        );
+        assert!(
+            decide(
+                &p,
+                &http_req("api.example.com", "GET", "/repos/acme/app?state=open")
+            )
+            .allow
+        );
+        assert!(
+            !decide(
+                &p,
+                &http_req(
+                    "api.example.com",
+                    "GET",
+                    "/repos/acme/app_evil?x=/repos/acme/app"
+                )
+            )
+            .allow
+        );
+        // Malicious targets rejected before rule match.
+        let d = decide(
+            &p,
+            &http_req("api.example.com", "GET", "/repos/acme/app/..;v=1/secret"),
+        );
+        assert!(!d.allow);
+        assert_eq!(d.rule_ids, vec!["deny:request-target".to_string()]);
+    }
 }

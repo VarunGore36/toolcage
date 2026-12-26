@@ -506,6 +506,7 @@ fs:
     // A structurally-built policy (bypassing load) must fail closed too.
     let typo = policy::Policy {
         tool: "t".into(),
+        version: 0,
         min_isolation: "tier0".into(),
         fs: policy::FsPolicy {
             mounts: vec![policy::Mount {
